@@ -164,6 +164,70 @@ test("sends a text menu when WhatsApp rejects the interactive menu", async () =>
   assert.match(sentTexts[0], /About the platform/);
 });
 
+test("opens the menu for a first-message MENU and routes numbered text choices", async () => {
+  const states = new Map<string, SupportConversationState>();
+  const conversations: SupportConversationStore = {
+    async get(jid) {
+      const state = states.get(jid);
+      return state ? structuredClone(state) : null;
+    },
+    async save(jid, state) {
+      states.set(jid, structuredClone(state));
+    },
+  };
+  const sentTexts: string[] = [];
+  const store: InboundMessageStore = {
+    async claim() { return true; },
+    async markSent() {},
+    async markFailed() {},
+  };
+  const sender: MessageSender = {
+    canSend: () => true,
+    async sendText(_jid, text) {
+      sentTexts.push(text);
+      return {};
+    },
+    async sendInteractive() {
+      throw new Error("interactive messages unavailable");
+    },
+  };
+  const bot = new CustomerSupportBot(store, sender, { conversations });
+  const jid = "255712345678@s.whatsapp.net";
+
+  assert.equal(await bot.handle({
+    id: "first-menu",
+    remoteJid: jid,
+    fromMe: false,
+    text: "MENU",
+  }), "replied");
+  assert.match(sentTexts[0], /1\. Kuhusu mfumo/);
+  assert.equal(states.get(jid)?.screen, "guest_menu");
+
+  assert.equal(await bot.handle({
+    id: "first-menu-choice",
+    remoteJid: jid,
+    fromMe: false,
+    text: "1",
+  }), "replied");
+  assert.match(sentTexts[1], /Kuhusu VICOBA Kidigitali/);
+
+  const languageJid = "255712345679@s.whatsapp.net";
+  assert.equal(await bot.handle({
+    id: "language-greeting",
+    remoteJid: languageJid,
+    fromMe: false,
+    text: "hello",
+  }), "replied");
+  assert.match(sentTexts[2], /1\. Kiswahili/);
+  assert.equal(await bot.handle({
+    id: "language-number-choice",
+    remoteJid: languageJid,
+    fromMe: false,
+    text: "2",
+  }), "replied");
+  assert.match(sentTexts[3], /1\. About the platform/);
+});
+
 test("requires a WhatsApp PIN before requesting and returning member data", async () => {
   const inbound = new Map<string, "processing" | "sent" | "failed">();
   const conversationsByJid = new Map<string, SupportConversationState>();

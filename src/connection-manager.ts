@@ -108,7 +108,13 @@ export class ConnectionManager implements MessageSender {
     this.lastReportedStatus = state.status;
     this.desiredConnected = state.desiredState === "connected";
     if (this.desiredConnected) {
-      this.logger.info("🔄 Restoring saved WhatsApp connection.");
+      const hasLinkedSession = Boolean(this.authState.creds.me?.id);
+      this.logger.info(
+        { hasLinkedSession },
+        hasLinkedSession
+          ? "🔄 Restoring the linked WhatsApp session."
+          : "📲 WhatsApp needs QR pairing; waiting for a code to scan."
+      );
       await this.ensureSocket();
     } else {
       await this.setOperationalStatus("disconnected");
@@ -256,6 +262,7 @@ export class ConnectionManager implements MessageSender {
 
   private async createSocket(): Promise<void> {
     const generation = ++this.generation;
+    await this.setOperationalStatus("connecting");
     const socket = this.socketFactory({
       auth: { creds: this.authState.creds, keys: this.authState.keys },
       autoConnect: false,
@@ -404,14 +411,19 @@ export class ConnectionManager implements MessageSender {
         width: 512,
         errorCorrectionLevel: "M",
       });
+      const expiresAt = new Date(Date.now() + this.config.qrTtlMs);
       await saveQr(
         this.pool,
         this.config.accountId,
         this.envelope,
         dataUrl,
-        new Date(Date.now() + this.config.qrTtlMs)
+        expiresAt
       );
       await this.setOperationalStatus("connecting");
+      this.logger.info(
+        { expiresAt: expiresAt.toISOString() },
+        "📲 WhatsApp QR code is ready to scan from the admin dashboard."
+      );
       return;
     }
 

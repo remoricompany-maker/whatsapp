@@ -43,6 +43,7 @@ export type SupportConversationState = {
   notificationFilter?: "all" | "read" | "unread";
   supportCategory?: "Muonekano" | "Kufanya kazi" | "Taarifa" | "Nyingine" | null;
   supportDraft?: string | null;
+  menuOptions?: Array<{ id: string; title: string }>;
 };
 
 export interface SupportConversationStore {

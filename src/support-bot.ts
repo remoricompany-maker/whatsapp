@@ -215,7 +215,7 @@ export class CustomerSupportBot {
   }
 
   private async reply(message: IncomingSupportMessage): Promise<void> {
-    const text = message.text?.trim() ?? "";
+    let text = message.text?.trim() ?? "";
     const conversations = this.options.conversations;
     let state = conversations
       ? await conversations.get(message.remoteJid)
@@ -232,8 +232,9 @@ export class CustomerSupportBot {
         );
         return;
       }
+      let startedState: SupportConversationState;
       try {
-        state = await this.startConversation(message.remoteJid);
+        startedState = await this.startConversation(message.remoteJid);
       } catch (error) {
         if (!(error instanceof SelfServiceError)) throw error;
         this.options.onServiceError?.(error.code, error.status);
@@ -245,13 +246,36 @@ export class CustomerSupportBot {
         );
         return;
       }
-      if (conversations) await conversations.save(message.remoteJid, state);
+      state = startedState;
+      await conversations.save(message.remoteJid, startedState);
+      if (this.isExplicitMenuRequest(text)) {
+        startedState.language = isEnglish(text) ? "en" : "sw";
+        startedState.screen = this.isActiveMember(startedState) ? "member_menu" : "guest_menu";
+        await this.saveAndReply(message.remoteJid, startedState, () =>
+          this.isActiveMember(startedState)
+            ? this.sendMemberMenu(message.remoteJid, startedState)
+            : this.sendGuestMenu(message.remoteJid, startedState)
+        );
+        return;
+      }
+      const initialLanguage = this.languageChoice(text, true);
+      if (initialLanguage) {
+        startedState.language = initialLanguage;
+        startedState.screen = this.isActiveMember(startedState) ? "member_menu" : "guest_menu";
+        await this.saveAndReply(message.remoteJid, startedState, () =>
+          this.isActiveMember(startedState)
+            ? this.sendMemberMenu(message.remoteJid, startedState)
+            : this.sendGuestMenu(message.remoteJid, startedState)
+        );
+        return;
+      }
       await this.sendLanguagePicker(message.remoteJid);
       return;
     }
 
-    if (text === "LANGUAGE_SW" || text === "LANGUAGE_EN") {
-      state.language = text === "LANGUAGE_EN" ? "en" : "sw";
+    const languageChoice = this.languageChoice(text, state.screen === "language");
+    if (languageChoice) {
+      state.language = languageChoice;
       state.screen = this.isActiveMember(state) ? "member_menu" : "guest_menu";
       state.pendingAction = null;
       state.returnScreen = null;
@@ -260,6 +284,11 @@ export class CustomerSupportBot {
           ? this.sendMemberMenu(message.remoteJid, state)
           : this.sendGuestMenu(message.remoteJid, state)
       );
+      return;
+    }
+
+    if (state.screen === "language" && /^\d+$/.test(text)) {
+      await this.sendLanguagePicker(message.remoteJid);
       return;
     }
 
@@ -325,6 +354,8 @@ export class CustomerSupportBot {
       await this.sendContextualHelp(message.remoteJid, state);
       return;
     }
+
+    text = this.menuSelection(text, state) ?? text;
 
     if (this.isLanguageRequest(text) || text === "LANGUAGE") {
       state.screen = "language";
@@ -518,7 +549,7 @@ export class CustomerSupportBot {
           ],
         },
       },
-      "Chagua lugha / Choose language: LANGUAGE_SW · LANGUAGE_EN"
+      "Chagua lugha / Choose language:\n1. Kiswahili (reply 1 or Kiswahili)\n2. English (reply 2 or English)"
     );
   }
 
@@ -530,6 +561,7 @@ export class CustomerSupportBot {
     state.screen = "guest_menu";
     await this.sendListMenu(
       remoteJid,
+      state,
       sw ? "Huduma za mteja" : "Customer service",
       sw
         ? "Chagua unachohitaji. Usitume PIN, OTP au nenosiri. Tuma MENU kuona menyu kuu."
@@ -581,6 +613,7 @@ export class CustomerSupportBot {
     }
     await this.sendListMenu(
       remoteJid,
+      state,
       sw ? "Huduma za mwanachama" : "Member services",
       `${greeting}\n${sw ? "PIN inahitajika kabla ya taarifa binafsi." : "Verify your PIN before viewing private information."}`,
       rows
@@ -589,6 +622,7 @@ export class CustomerSupportBot {
 
   private async sendListMenu(
     remoteJid: string,
+    state: SupportConversationState,
     title: string,
     body: string,
     rows: Array<{ id: string; title: string; description?: string }>
@@ -603,6 +637,11 @@ export class CustomerSupportBot {
       title: row.title.slice(0, 24),
       ...(row.description ? { description: row.description.slice(0, 72) } : {}),
     }));
+    state.menuOptions = normalizedRows.map(({ id, title: rowTitle }) => ({
+      id,
+      title: rowTitle,
+    }));
+    await this.options.conversations?.save(remoteJid, state);
     await this.sendInteractive(
       remoteJid,
       {
@@ -616,7 +655,7 @@ export class CustomerSupportBot {
           sections: [{ rows: normalizedRows }],
         },
       },
-      `${body}\n${normalizedRows.map((row) => row.title).join(" · ")}\n${footer}`
+      `${body}\n${normalizedRows.map((row, index) => `${index + 1}. ${row.title}`).join("\n")}\n${footer}`
     );
   }
 
@@ -762,7 +801,7 @@ export class CustomerSupportBot {
       await this.sendMemberMenu(remoteJid, state);
       return;
     }
-    await this.sendListMenu(remoteJid, menu.title, menu.body, menu.rows);
+    await this.sendListMenu(remoteJid, state, menu.title, menu.body, menu.rows);
   }
 
   private async sendGuestPage(
@@ -1080,6 +1119,7 @@ export class CustomerSupportBot {
     await this.options.conversations?.save(remoteJid, state);
     await this.sendListMenu(
       remoteJid,
+      state,
       sw ? "Aina ya msaada" : "Support category",
       sw
         ? "Chagua aina ya tatizo. Utaombwa kuthibitisha kabla ya kutuma."
@@ -1899,6 +1939,63 @@ export class CustomerSupportBot {
 
   private isLanguageRequest(text: string): boolean {
     return text === "LANGUAGE" || /^(lugha|language)$/i.test(text);
+  }
+
+  private isExplicitMenuRequest(text: string): boolean {
+    return /^(menu|start|main_menu)[!.?]*$/i.test(text);
+  }
+
+  private languageChoice(
+    text: string,
+    allowTextSelection = false
+  ): SupportLanguage | null {
+    const normalized = text.trim().toLocaleLowerCase();
+    if (
+      normalized === "language_en" ||
+      (allowTextSelection &&
+        (normalized === "english" || normalized === "en" || normalized === "2"))
+    ) {
+      return "en";
+    }
+    if (
+      normalized === "language_sw" ||
+      (allowTextSelection &&
+        (normalized === "kiswahili" || normalized === "sw" || normalized === "1"))
+    ) {
+      return "sw";
+    }
+    return null;
+  }
+
+  private menuSelection(
+    text: string,
+    state: SupportConversationState
+  ): string | null {
+    const menuScreens: SupportConversationState["screen"][] = [
+      "guest_menu",
+      "member_menu",
+      "group_menu",
+      "account_menu",
+      "contributions_menu",
+      "loans_menu",
+      "repayments_menu",
+      "financial_menu",
+      "notifications_menu",
+      "settings_menu",
+      "member_help",
+      "support_topics",
+    ];
+    if (!menuScreens.includes(state.screen) || !state.menuOptions?.length) {
+      return null;
+    }
+
+    const normalized = text.trim().toLocaleLowerCase();
+    if (/^\d+$/.test(normalized)) {
+      return state.menuOptions[Number(normalized) - 1]?.id ?? null;
+    }
+    return state.menuOptions.find(
+      (option) => option.title.trim().toLocaleLowerCase() === normalized
+    )?.id ?? null;
   }
 
   private isActiveMember(state: SupportConversationState): boolean {
