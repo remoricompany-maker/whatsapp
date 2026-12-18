@@ -21,6 +21,7 @@ export type MessageTemplateFields = {
   groupName?: string;
   title?: string;
   status?: string;
+  purpose?: "verify_phone" | "reset_password";
 };
 
 function money(fields: MessageTemplateFields): string {
@@ -30,14 +31,34 @@ function money(fields: MessageTemplateFields): string {
 }
 
 export function buildMessage(kind: MessageKind, fields: MessageTemplateFields): string {
-  if (fields.body?.trim()) return fields.body.trim();
+  if (kind !== "otp" && fields.body?.trim()) return fields.body.trim();
 
   const group = fields.groupName ? ` kwa kikundi ${fields.groupName}` : "";
   const reference = fields.reference ? ` Rejea: ${fields.reference}.` : "";
 
   switch (kind) {
-    case "otp":
-      return `Msimbo wako wa VICOBA Kidigitali ni ${fields.code ?? ""}. Unaisha baada ya dakika 10. Usimpe mtu yeyote.`;
+    case "otp": {
+      const code = fields.code ?? "";
+      if (fields.purpose === "reset_password") {
+        return [
+          "🔐 *Ombi la kubadilisha nenosiri*",
+          "",
+          `Msimbo wako wa uthibitisho ni *${code}*.`,
+          "⏳ Unaisha baada ya dakika 10.",
+          "⚠️ Ikiwa hukuomba kubadilisha nenosiri, puuza ujumbe huu. Usimpe mtu yeyote msimbo wako.",
+        ].join("\n");
+      }
+      if (fields.purpose === "verify_phone") {
+        return [
+          "👋 *Karibu VICOBA Kidigitali!*",
+          "",
+          `Thibitisha namba yako kwa msimbo huu: *${code}*.`,
+          "⏳ Unaisha baada ya dakika 10.",
+          "🔒 Usishiriki msimbo huu na mtu yeyote.",
+        ].join("\n");
+      }
+      return `🔐 Msimbo wako wa VICOBA Kidigitali ni *${code}*. Unaisha baada ya dakika 10. Usimpe mtu yeyote.`;
+    }
     case "contribution":
       return `Mchango wako ${money(fields)} umerekodiwa${group}. Asante.${reference}`;
     case "shares":

@@ -51,6 +51,10 @@ node -e "console.log(require('node:crypto').randomBytes(48).toString('base64url'
 
 On first start, the service has no credentials and exposes a QR code. Scan it once from the WhatsApp application. Credentials and signal keys are encrypted in PostgreSQL, so ordinary restarts and redeployments restore the session. A WhatsApp logout or revoked session requires an explicit new scan.
 
+## Member notification templates
+
+Phone verification during sign-up and password recovery use separate Swahili WhatsApp templates. Both include a one-time code that expires after 10 minutes and warn members not to share it. Passwords are never sent in WhatsApp messages.
+
 ## Security
 
 - Internal APIs require `x-service-token`.
