@@ -10,7 +10,7 @@ Deploy this service on an always-running Railway plan. Railway serverless-style 
 
 1. Push this repository to GitHub.
 2. In Railway, create a PostgreSQL database and a separate service.
-3. Set the service root directory to `whatsapp-service`.
+3. Use the repository root as the service root (leave Railway's root directory unset/default).
 4. Use [railway.json](./railway.json). Railway will run migrations before starting the service.
 5. Set the variables from `.env.example`.
 6. Attach PostgreSQL and set `DATABASE_URL` to the private Railway PostgreSQL URL.
