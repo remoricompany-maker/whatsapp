@@ -161,7 +161,7 @@ test("sends a text menu when WhatsApp rejects the interactive menu", async () =>
     text: "LANGUAGE_EN",
   }), "replied");
   assert.equal(interactiveErrors.length, 1);
-  assert.match(sentTexts[0], /Choose: Contributions/);
+  assert.match(sentTexts[0], /About the platform/);
 });
 
 test("requires a WhatsApp PIN before requesting and returning member data", async () => {
@@ -178,6 +178,14 @@ test("requires a WhatsApp PIN before requesting and returning member data", asyn
   };
   const messages: Array<{ jid: string; text?: string; interactive?: SupportInteractiveMessage }> = [];
   const memberDataCalls: Array<{ accessToken: string; action: string }> = [];
+  const supportReportCalls: Array<{ description: string; consentToSubmit: true }> = [];
+  const groups = Array.from({ length: 11 }, (_, index) => ({
+    id: `00000000-0000-4000-8000-${String(index + 1).padStart(12, "0")}`,
+    name: `Group ${index + 1}`,
+    status: "active",
+    role: "member",
+    membership_status: "active",
+  }));
   const service: WhatsAppSelfServiceApi = {
     async identify() {
       return {
@@ -196,8 +204,16 @@ test("requires a WhatsApp PIN before requesting and returning member data", asyn
     },
     async memberData<T>(accessToken: string, action: string): Promise<T> {
       memberDataCalls.push({ accessToken, action });
+      if (action === "groups") return groups as T;
       const profile: unknown = { fullName: "Asha Member", phoneLast4: "5678" };
       return profile as T;
+    },
+    async submitSupportReport(input) {
+      supportReportCalls.push({
+        description: input.description,
+        consentToSubmit: input.consentToSubmit,
+      });
+      return { reportId: "report-test", status: "received" };
     },
   };
   const store: InboundMessageStore = {
@@ -253,17 +269,17 @@ test("requires a WhatsApp PIN before requesting and returning member data", asyn
   assert.equal(memberDataCalls.length, 0);
   assert.match(messages[messages.length - 1].text ?? "", /Verify your PIN/i);
 
-  await send("START_PIN");
   await send("1234");
   assert.ok(messages.some((entry) => entry.text?.includes("PIN verified")));
   assert.equal(messages.some((entry) => entry.text?.includes("short-lived-test-grant")), false);
-
-  await send("DATA_PROFILE");
   assert.deepEqual(memberDataCalls, [{
     accessToken: "short-lived-test-grant",
     action: "profile",
   }]);
-  assert.match(messages[messages.length - 1].text ?? "", /Asha Member/);
+  assert.match(
+    JSON.stringify(messages[messages.length - 1]),
+    /Asha Member/
+  );
 
   await send("LANGUAGE_SW");
   const swahiliMenu = messages[messages.length - 1].interactive;
@@ -272,4 +288,45 @@ test("requires a WhatsApp PIN before requesting and returning member data", asyn
   assert.ok(swahiliMenu.list.sections[0].rows.every(
     (row) => row.title.length <= 24
   ));
+
+  await send("GROUP_MENU");
+  await send("SWITCH_GROUP");
+  const firstGroupPage = messages.slice().reverse().find((entry) =>
+    entry.interactive && "list" in entry.interactive &&
+    entry.interactive.list.title === "Chagua kikundi"
+  )?.interactive;
+  assert.ok(firstGroupPage && "list" in firstGroupPage);
+  if (!firstGroupPage || !("list" in firstGroupPage)) {
+    throw new Error("Expected the first group page list.");
+  }
+  assert.equal(firstGroupPage.list.sections[0].rows.length, 10);
+  await send("GROUPS_NEXT_PAGE");
+  const finalGroupPage = messages.slice().reverse().find((entry) =>
+    entry.interactive && "list" in entry.interactive &&
+    entry.interactive.list.title === "Chagua kikundi"
+  )?.interactive;
+  assert.ok(finalGroupPage && "list" in finalGroupPage);
+  if (!finalGroupPage || !("list" in finalGroupPage)) {
+    throw new Error("Expected the final group page list.");
+  }
+  assert.equal(finalGroupPage.list.sections[0].rows.length, 1);
+  await send(groups[10].id);
+  const selectedGroupMenu = messages[messages.length - 1].interactive;
+  assert.ok(selectedGroupMenu && "list" in selectedGroupMenu);
+  if (!selectedGroupMenu || !("list" in selectedGroupMenu)) {
+    throw new Error("Expected the selected group menu.");
+  }
+  assert.equal(selectedGroupMenu.list.title, "Vikundi vyangu");
+
+  await send("MENU");
+  await send("SUPPORT_START");
+  await send("SUPPORT_TOPIC_NYINGINE");
+  await send("The menu is not loading");
+  assert.equal(supportReportCalls.length, 0);
+  await send("SUPPORT_CONFIRM");
+  assert.deepEqual(supportReportCalls, [{
+    description: "The menu is not loading",
+    consentToSubmit: true,
+  }]);
+  assert.match(messages[messages.length - 1].text ?? "", /report-test/);
 });

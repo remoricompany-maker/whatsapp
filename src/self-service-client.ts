@@ -24,11 +24,45 @@ export type WhatsAppGrant = {
 
 export type MemberDataAction =
   | "profile"
+  | "account"
   | "groups"
   | "shares"
   | "contributions"
+  | "savings"
   | "loans"
-  | "repayments";
+  | "repayments"
+  | "pending_repayments"
+  | "loan_balance"
+  | "financial_history"
+  | "notifications"
+  | "group_overview"
+  | "group_members"
+  | "group_roles"
+  | "group_activity"
+  | "group_contributions"
+  | "group_shares"
+  | "group_loans"
+  | "group_repayments"
+  | "group_ledger";
+
+export type MemberDataOptions = {
+  page?: number;
+  from?: string;
+  to?: string;
+  notificationFilter?: "all" | "read" | "unread";
+};
+
+export type SupportReportInput = {
+  phone: string;
+  category: "Muonekano" | "Kufanya kazi" | "Taarifa" | "Nyingine";
+  description: string;
+  consentToSubmit: true;
+};
+
+export type SupportReportResult = {
+  reportId: string;
+  status: "received";
+};
 
 export class SelfServiceError extends Error {
   constructor(
@@ -46,8 +80,10 @@ export interface WhatsAppSelfServiceApi {
   memberData<T>(
     accessToken: string,
     action: MemberDataAction,
-    groupId?: string
+    groupId?: string,
+    options?: MemberDataOptions
   ): Promise<T>;
+  submitSupportReport(input: SupportReportInput): Promise<SupportReportResult>;
 }
 
 export class WhatsAppSelfServiceClient implements WhatsAppSelfServiceApi {
@@ -74,13 +110,19 @@ export class WhatsAppSelfServiceClient implements WhatsAppSelfServiceApi {
   memberData<T>(
     accessToken: string,
     action: MemberDataAction,
-    groupId?: string
+    groupId?: string,
+    options: MemberDataOptions = {}
   ): Promise<T> {
     return this.request("/api/v1/internal/whatsapp/member-data", {
       accessToken,
       action,
       ...(groupId ? { groupId } : {}),
+      ...options,
     });
+  }
+
+  submitSupportReport(input: SupportReportInput): Promise<SupportReportResult> {
+    return this.request("/api/v1/internal/whatsapp/support-reports", input);
   }
 
   private async request<T>(path: string, body: Record<string, unknown>): Promise<T> {

@@ -6,14 +6,43 @@ import type { SupportLanguage } from "./support-bot.js";
 
 export type SupportConversationState = {
   language: SupportLanguage | null;
-  screen: "language" | "guest_menu" | "awaiting_pin" | "member_menu" | "group_menu";
+  screen:
+    | "language"
+    | "guest_menu"
+    | "awaiting_pin"
+    | "member_menu"
+    | "group_menu"
+    | "selecting_group"
+    | "guest_page"
+    | "account_menu"
+    | "contributions_menu"
+    | "loans_menu"
+    | "repayments_menu"
+    | "financial_menu"
+    | "notifications_menu"
+    | "settings_menu"
+    | "member_help"
+    | "awaiting_date_filter"
+    | "support_topics"
+    | "awaiting_support_description"
+    | "awaiting_support_confirmation"
+    | "data_view";
   registered: boolean | null;
   accountStatus: string | null;
   hasAccessPin: boolean | null;
   accessToken: string | null;
   tokenExpiresAt: string | null;
   selectedGroupId: string | null;
-  pendingAction: MemberDataAction | null;
+  pendingAction: MemberDataAction | "group_menu" | null;
+  currentAction?: MemberDataAction | null;
+  returnScreen?: SupportConversationState["screen"] | null;
+  page?: number;
+  pageHasMore?: boolean;
+  dateFrom?: string | null;
+  dateTo?: string | null;
+  notificationFilter?: "all" | "read" | "unread";
+  supportCategory?: "Muonekano" | "Kufanya kazi" | "Taarifa" | "Nyingine" | null;
+  supportDraft?: string | null;
 };
 
 export interface SupportConversationStore {

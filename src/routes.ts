@@ -11,6 +11,7 @@ import { ServiceError, publicErrorMessage } from "./errors.js";
 import type { ServiceLogger } from "./logger.js";
 import type { MessageQueue } from "./message-queue.js";
 import { MESSAGE_KINDS } from "./templates.js";
+import { getWhatsAppMonitoringSummary } from "./monitoring.js";
 
 const messageSchema = z.object({
   phone: z.string().min(6).max(30),
@@ -119,6 +120,15 @@ export function createApp(input: {
       },
     });
   }));
+
+  internal.get(
+    "/monitoring",
+    asyncRoute(async (_request, response) => {
+      response.json({
+        data: await getWhatsAppMonitoringSummary(pool, config.accountId, envelope),
+      });
+    })
+  );
 
   internal.get(
     "/connection/status",

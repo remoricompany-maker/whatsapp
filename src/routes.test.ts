@@ -12,6 +12,24 @@ const serviceToken = "test-service-token-with-at-least-32-bytes";
 const logger = { error() {}, warn() {}, info() {} } as unknown as ServiceLogger;
 const envelope = new EncryptedEnvelope(randomBytes(32));
 let lastEnqueued: unknown;
+const pool = {
+  query: async (sql: string) => {
+    if (sql.includes("FROM wa_message_jobs")) {
+      return {
+        rows: [{
+          pending: "2",
+          processing: "1",
+          failed: "0",
+          dead: "0",
+          sent_accepted_24h: "4",
+          otp_accepted_24h: "2",
+        }],
+        rowCount: 1,
+      };
+    }
+    return { rows: [], rowCount: 1 };
+  },
+};
 
 const manager = {
   canSend: () => false,
@@ -39,7 +57,7 @@ const app = createApp({
     accountId: "test",
     port: 0,
   } as never,
-  pool: { query: async () => ({ rows: [], rowCount: 1 }) } as never,
+  pool: pool as never,
   envelope,
   manager: manager as never,
   queue: queue as never,
@@ -76,6 +94,34 @@ test("internal endpoints require the service token", async () => {
   assert.equal(authorized.status, 200);
   const body = (await authorized.json()) as { data: { status: string } };
   assert.equal(body.data.status, "disconnected");
+});
+
+test("monitoring requires service authentication and returns privacy-safe counts", async () => {
+  const unauthorized = await fetch(`${baseUrl}/internal/v1/monitoring`);
+  assert.equal(unauthorized.status, 401);
+
+  const response = await fetch(`${baseUrl}/internal/v1/monitoring`, {
+    headers: { "x-service-token": serviceToken },
+  });
+  assert.equal(response.status, 200);
+  const body = await response.json() as {
+    data: {
+      queue: { pending: number; sentAcceptedByWhatsAppLast24Hours: number };
+      conversations: Record<string, number>;
+      deliveryConfirmationAvailable: boolean;
+    };
+  };
+  assert.equal(body.data.queue.pending, 2);
+  assert.equal(body.data.queue.sentAcceptedByWhatsAppLast24Hours, 4);
+  assert.equal(body.data.deliveryConfirmationAvailable, false);
+  assert.deepEqual(body.data.conversations, {
+    active: 0,
+    awaitingPin: 0,
+    supportFlow: 0,
+    dataView: 0,
+    unreadable: 0,
+  });
+  assert.equal(JSON.stringify(body).includes(serviceToken), false);
 });
 
 test("internal endpoints accept Railway forwarded client IP headers", async () => {

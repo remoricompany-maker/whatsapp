@@ -1,4 +1,6 @@
 import type pg from "pg";
+import { recordOperationalEvent } from "./operational-events.js";
+import type { ServiceLogger } from "./logger.js";
 
 export interface InboundMessageStore {
   claim(messageId: string): Promise<boolean>;
@@ -11,7 +13,8 @@ export class SqlInboundMessageStore implements InboundMessageStore {
 
   constructor(
     private readonly pool: pg.Pool,
-    private readonly accountId: string
+    private readonly accountId: string,
+    private readonly logger?: ServiceLogger
   ) {}
 
   async claim(messageId: string): Promise<boolean> {
@@ -40,7 +43,11 @@ export class SqlInboundMessageStore implements InboundMessageStore {
        RETURNING message_id`,
       [this.accountId, messageId]
     );
-    return (result.rowCount ?? 0) > 0;
+    const claimed = (result.rowCount ?? 0) > 0;
+    if (!claimed) {
+      await this.recordEvent("inbound_duplicate");
+    }
+    return claimed;
   }
 
   async markSent(messageId: string): Promise<void> {
@@ -50,6 +57,7 @@ export class SqlInboundMessageStore implements InboundMessageStore {
         WHERE account_id = $1 AND message_id = $2`,
       [this.accountId, messageId]
     );
+    await this.recordEvent("inbound_reply_accepted");
   }
 
   async markFailed(messageId: string): Promise<void> {
@@ -59,5 +67,19 @@ export class SqlInboundMessageStore implements InboundMessageStore {
         WHERE account_id = $1 AND message_id = $2`,
       [this.accountId, messageId]
     );
+    await this.recordEvent("inbound_processing_failure");
+  }
+
+  private async recordEvent(
+    eventType: "inbound_duplicate" | "inbound_processing_failure" | "inbound_reply_accepted"
+  ): Promise<void> {
+    try {
+      await recordOperationalEvent(this.pool, this.accountId, eventType);
+    } catch (error) {
+      this.logger?.error(
+        { err: error, eventType },
+        "WhatsApp operational event could not be recorded."
+      );
+    }
   }
 }

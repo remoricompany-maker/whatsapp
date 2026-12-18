@@ -13,6 +13,7 @@ import {
 } from "./self-service-client.js";
 
 export type SupportLanguage = "sw" | "en";
+const GROUP_PAGE_SIZE = 10;
 
 export type IncomingSupportMessage = {
   id: string;
@@ -99,7 +100,7 @@ const replies: Record<SupportLanguage, Record<"contributions" | "shares" | "loan
 };
 
 function isMenuRequest(text: string): boolean {
-  return /^(menu|help|start|msaada|habari|hello|hi|hey)[!.?]*$/i.test(text);
+  return /^(menu|start|habari|hello|hi|hey)[!.?]*$/i.test(text);
 }
 
 function isEnglish(text: string): boolean {
@@ -124,6 +125,7 @@ export function buildSupportReply(
     : isSwahili(text)
       ? "sw"
       : preferredLanguage;
+  if (/^(help|msaada)$/i.test(text)) return menu[language];
   if (!text) {
     return language === "sw"
       ? "📩 Kwa sasa naweza kusaidia kwa ujumbe wa maandishi tu. Andika MENU kuona machaguo."
@@ -251,18 +253,12 @@ export class CustomerSupportBot {
     if (text === "LANGUAGE_SW" || text === "LANGUAGE_EN") {
       state.language = text === "LANGUAGE_EN" ? "en" : "sw";
       state.screen = this.isActiveMember(state) ? "member_menu" : "guest_menu";
+      state.pendingAction = null;
+      state.returnScreen = null;
       await this.saveAndReply(message.remoteJid, state, () =>
         this.isActiveMember(state)
           ? this.sendMemberMenu(message.remoteJid, state)
           : this.sendGuestMenu(message.remoteJid, state)
-      );
-      return;
-    }
-
-    if (this.isLanguageRequest(text)) {
-      state.screen = "language";
-      await this.saveAndReply(message.remoteJid, state, () =>
-        this.sendLanguagePicker(message.remoteJid)
       );
       return;
     }
@@ -271,13 +267,47 @@ export class CustomerSupportBot {
       await this.handlePin(message.remoteJid, text, state);
       return;
     }
-    if (state.screen === "group_menu" && state.pendingAction) {
+    if (text === "GROUPS_NEXT_PAGE" || text === "GROUPS_PREVIOUS_PAGE") {
+      await this.changeGroupPage(
+        message.remoteJid,
+        state,
+        text === "GROUPS_NEXT_PAGE" ? 1 : -1
+      );
+      return;
+    }
+    if (
+      state.screen === "selecting_group" &&
+      state.pendingAction &&
+      !this.isMenuRequest(text) &&
+      !/^(back|nyuma|cancel|ghairi)$/i.test(text)
+    ) {
       await this.handleGroupSelection(message.remoteJid, text, state);
+      return;
+    }
+    if (
+      state.screen === "awaiting_support_description" ||
+      state.screen === "awaiting_support_confirmation"
+    ) {
+      await this.handleSupportInput(message.remoteJid, text, state);
+      return;
+    }
+    if (state.screen === "support_topics" && /^SUPPORT_TOPIC_/i.test(text)) {
+      await this.chooseSupportTopic(message.remoteJid, text, state);
+      return;
+    }
+    if (state.screen === "awaiting_date_filter") {
+      await this.handleDateFilter(message.remoteJid, text, state);
       return;
     }
 
     if (this.isMenuRequest(text) || text === "MAIN_MENU") {
       state.screen = this.isActiveMember(state) ? "member_menu" : "guest_menu";
+      state.pendingAction = null;
+      state.currentAction = null;
+      state.returnScreen = null;
+      state.page = 1;
+      state.dateFrom = null;
+      state.dateTo = null;
       await this.saveAndReply(message.remoteJid, state, () =>
         this.isActiveMember(state)
           ? this.sendMemberMenu(message.remoteJid, state)
@@ -286,7 +316,64 @@ export class CustomerSupportBot {
       return;
     }
 
+    if (text === "BACK" || text === "NYUMA" || text === "CANCEL" || text === "GHAIRI") {
+      await this.navigateBack(message.remoteJid, state);
+      return;
+    }
+
+    if (/^(help|msaada)$/i.test(text)) {
+      await this.sendContextualHelp(message.remoteJid, state);
+      return;
+    }
+
+    if (this.isLanguageRequest(text) || text === "LANGUAGE") {
+      state.screen = "language";
+      await this.saveAndReply(message.remoteJid, state, () =>
+        this.sendLanguagePicker(message.remoteJid)
+      );
+      return;
+    }
+
+    if (text === "NEXT_PAGE" || text === "PREVIOUS_PAGE") {
+      await this.changePage(message.remoteJid, state, text === "NEXT_PAGE" ? 1 : -1);
+      return;
+    }
+    if (text === "FILTER_DATES") {
+      if (!state.currentAction) {
+        state.currentAction = state.screen === "contributions_menu"
+          ? "contributions"
+          : state.screen === "financial_menu"
+            ? "financial_history"
+            : null;
+      }
+      if (state.screen !== "data_view") {
+        state.returnScreen = state.screen;
+      }
+      state.screen = "awaiting_date_filter";
+      await this.saveAndReply(message.remoteJid, state, () =>
+        this.sender.sendText(
+          message.remoteJid,
+          this.language(state) === "sw"
+            ? "📅 Tuma tarehe kuanzia na hadi kwa muundo YYYY-MM-DD,YYYY-MM-DD. Mfano: 2026-01-01,2026-01-31. Andika CLEAR_FILTER kuondoa kichujio au BACK kurudi."
+            : "📅 Send start and end dates as YYYY-MM-DD,YYYY-MM-DD. Example: 2026-01-01,2026-01-31. Type CLEAR_FILTER to remove the filter or BACK to return."
+        ).then(() => undefined)
+      );
+      return;
+    }
+    if (text === "CLEAR_FILTER") {
+      state.dateFrom = null;
+      state.dateTo = null;
+      state.page = 1;
+      await this.saveAndReply(message.remoteJid, state, () =>
+        this.rerunCurrentAction(message.remoteJid, state)
+      );
+      return;
+    }
+
     if (text === "SET_ACCESS_PIN") {
+      state.pendingAction = null;
+      state.screen = "member_menu";
+      await this.options.conversations?.save(message.remoteJid, state);
       const language = this.language(state);
       await this.sender.sendText(
         message.remoteJid,
@@ -298,28 +385,68 @@ export class CustomerSupportBot {
     }
 
     if (text === "START_PIN") {
+      state.pendingAction = null;
       await this.promptForPin(message.remoteJid, state);
       return;
     }
 
-    if (text === "REGISTER_APP") {
-      const language = this.language(state);
-      await this.sender.sendText(
+    if (
+      text === "NOTIFICATIONS_ALL" ||
+      text === "NOTIFICATIONS_READ" ||
+      text === "NOTIFICATIONS_UNREAD"
+    ) {
+      state.notificationFilter = text === "NOTIFICATIONS_READ"
+        ? "read"
+        : text === "NOTIFICATIONS_UNREAD"
+          ? "unread"
+          : "all";
+      state.page = 1;
+      await this.handleMemberAction(message.remoteJid, "DATA_NOTIFICATIONS", state);
+      return;
+    }
+
+    if (text === "SWITCH_GROUP" || text === "GROUP_SELECT") {
+      await this.openGroupPicker(message.remoteJid, state);
+      return;
+    }
+
+    if (text === "NOTIFICATION_SETTINGS") {
+      await this.sendPage(
         message.remoteJid,
-        language === "sw"
-          ? "📲 Ili kujisajili, fungua programu rasmi ya VICOBA Kidigitali na uchague “Jisajili”. Usitume nenosiri lako kwa WhatsApp."
-          : "📲 To register, open the official VICOBA Kidigitali app and choose “Sign up”. Do not send your password on WhatsApp."
+        state,
+        this.language(state) === "sw"
+          ? "🔔 Mipangilio ya arifa haipatikani kupitia WhatsApp kwa sasa. Tumia mipangilio ya programu rasmi."
+          : "🔔 Notification preferences are not available through WhatsApp yet. Use settings in the official app."
       );
       return;
     }
 
-    if (text.startsWith("DATA_")) {
-      await this.handleMemberAction(message.remoteJid, text, state);
+    if (this.guestAction(text)) {
+      await this.handleGuestAction(message.remoteJid, text, state);
       return;
     }
-
-    if (this.isUuid(text) && state.screen === "group_menu") {
+    if (text === "REGISTER_APP") {
+      await this.handleRegistrationRedirect(message.remoteJid, state);
+      return;
+    }
+    if (text === "SUPPORT_START" || text === "GUEST_CONTACT") {
+      await this.sendSupportTopics(message.remoteJid, state);
+      return;
+    }
+    if (text.startsWith("SUPPORT_TOPIC_")) {
+      await this.chooseSupportTopic(message.remoteJid, text, state);
+      return;
+    }
+    if (this.navigationScreen(text)) {
+      await this.openNavigation(message.remoteJid, text, state);
+      return;
+    }
+    if (this.isUuid(text) && state.screen === "selecting_group") {
       await this.handleGroupSelection(message.remoteJid, text, state);
+      return;
+    }
+    if (this.memberAction(text)) {
+      await this.handleMemberAction(message.remoteJid, text, state);
       return;
     }
 
@@ -367,6 +494,14 @@ export class CustomerSupportBot {
       tokenExpiresAt: null,
       selectedGroupId: null,
       pendingAction: null,
+      currentAction: null,
+      returnScreen: null,
+      page: 1,
+      dateFrom: null,
+      dateTo: null,
+      notificationFilter: "all",
+      supportCategory: null,
+      supportDraft: null,
     };
   }
 
@@ -392,32 +527,24 @@ export class CustomerSupportBot {
     state: SupportConversationState
   ): Promise<void> {
     const sw = this.language(state) === "sw";
-    await this.sendInteractive(
+    state.screen = "guest_menu";
+    await this.sendListMenu(
       remoteJid,
-      {
-        list: {
-          title: sw ? "Huduma za mteja" : "Customer service",
-          body: sw
-            ? "Chagua unachohitaji. Usitume PIN, OTP au nenosiri."
-            : "Choose what you need. Never send your PIN, OTP, or password.",
-          buttonText: sw ? "Fungua menyu" : "Open menu",
-          footer: "VICOBA Kidigitali",
-          sections: [{
-            rows: [
-              { id: "FAQ_CONTRIBUTIONS", title: sw ? "Michango" : "Contributions" },
-              { id: "FAQ_SHARES", title: sw ? "Hisa" : "Shares" },
-              { id: "FAQ_LOANS", title: sw ? "Mikopo" : "Loans" },
-              { id: "FAQ_ACCOUNT", title: sw ? "Akaunti na nenosiri" : "Account and password" },
-              { id: "FAQ_GROUP", title: sw ? "Msaada wa kikundi" : "Group support" },
-              { id: "REGISTER_APP", title: sw ? "Jisajili kwenye app" : "Register in app" },
-              { id: "LANGUAGE", title: sw ? "Badilisha lugha" : "Change language" },
-            ],
-          }],
-        },
-      },
+      sw ? "Huduma za mteja" : "Customer service",
       sw
-        ? "Chagua: Michango · Hisa · Mikopo · Akaunti · Kikundi · Jisajili"
-        : "Choose: Contributions · Shares · Loans · Account · Group · Register"
+        ? "Chagua unachohitaji. Usitume PIN, OTP au nenosiri. Tuma MENU kuona menyu kuu."
+        : "Choose what you need. Never send your PIN, OTP, or password. Send MENU for the main menu.",
+      [
+        { id: "GUEST_ABOUT", title: sw ? "Kuhusu mfumo" : "About the platform" },
+        { id: "GUEST_SERVICES", title: sw ? "Huduma zetu" : "Our services" },
+        { id: "GUEST_HOW", title: sw ? "Jinsi unavyofanya kazi" : "How it works" },
+        { id: "GUEST_BENEFITS", title: sw ? "Faida za mfumo" : "Benefits" },
+        { id: "GUEST_JOIN", title: sw ? "Jinsi ya kujiunga" : "How to join" },
+        { id: "REGISTER_APP", title: sw ? "Jisajili kwenye app" : "Register in app" },
+        { id: "LANGUAGE", title: sw ? "Badilisha lugha" : "Change language" },
+        { id: "GUEST_CONTACT", title: sw ? "Wasiliana nasi" : "Contact us" },
+        { id: "GUEST_HELP", title: sw ? "Msaada" : "Help" },
+      ]
     );
   }
 
@@ -429,35 +556,668 @@ export class CustomerSupportBot {
     const greeting = sw
       ? "👋 Karibu kwenye huduma ya mwanachama."
       : "👋 Welcome to member services.";
+    state.screen = "member_menu";
     const rows = [
-      { id: "START_PIN", title: sw ? "Thibitisha PIN" : "Verify WhatsApp PIN" },
-      { id: "DATA_PROFILE", title: sw ? "Taarifa za akaunti" : "Account profile" },
-      { id: "DATA_GROUPS", title: sw ? "Vikundi vyangu" : "My groups" },
-      { id: "DATA_SHARES", title: sw ? "Hisa zangu" : "My shares" },
-      { id: "DATA_CONTRIBUTIONS", title: sw ? "Michango yangu" : "My contributions" },
-      { id: "DATA_LOANS", title: sw ? "Mikopo yangu" : "My loans" },
-      { id: "DATA_REPAYMENTS", title: sw ? "Marejesho yangu" : "My repayments" },
-      { id: "FAQ_ACCOUNT", title: sw ? "Msaada wa nenosiri" : "Password support" },
+      { id: "ACCOUNT_MENU", title: sw ? "Akaunti yangu" : "My account" },
+      { id: "GROUP_MENU", title: sw ? "Vikundi vyangu" : "My groups" },
+      { id: "CONTRIBUTIONS_MENU", title: sw ? "Michango na akiba" : "Contributions & savings" },
+      { id: "LOANS_MENU", title: sw ? "Mikopo" : "Loans" },
+      { id: "REPAYMENTS_MENU", title: sw ? "Marejesho" : "Repayments" },
+      { id: "FINANCIAL_MENU", title: sw ? "Historia ya fedha" : "Financial history" },
+      { id: "NOTIFICATIONS_MENU", title: sw ? "Taarifa na arifa" : "Notifications" },
+      { id: "SETTINGS_MENU", title: sw ? "Mipangilio" : "Settings" },
+      { id: "MEMBER_HELP", title: sw ? "Msaada" : "Help" },
     ];
     if (state.hasAccessPin === false) {
       rows.unshift({
         id: "SET_ACCESS_PIN",
         title: sw ? "Weka PIN kwenye app" : "Set WhatsApp PIN",
       });
+    } else if (!this.validGrant(state)) {
+      rows.unshift({
+        id: "START_PIN",
+        title: sw ? "Thibitisha PIN" : "Verify WhatsApp PIN",
+      });
     }
+    await this.sendListMenu(
+      remoteJid,
+      sw ? "Huduma za mwanachama" : "Member services",
+      `${greeting}\n${sw ? "PIN inahitajika kabla ya taarifa binafsi." : "Verify your PIN before viewing private information."}`,
+      rows
+    );
+  }
+
+  private async sendListMenu(
+    remoteJid: string,
+    title: string,
+    body: string,
+    rows: Array<{ id: string; title: string; description?: string }>
+  ): Promise<void> {
+    const footer = this.language(
+      (await this.options.conversations?.get(remoteJid)) ?? this.emptyState("sw")
+    ) === "sw"
+      ? "Nyuma: BACK · Menyu kuu: MENU · Msaada: HELP"
+      : "Back: BACK · Main menu: MENU · Help: HELP";
+    const normalizedRows = rows.map((row) => ({
+      ...row,
+      title: row.title.slice(0, 24),
+      ...(row.description ? { description: row.description.slice(0, 72) } : {}),
+    }));
     await this.sendInteractive(
       remoteJid,
       {
         list: {
-          title: sw ? "Huduma za mwanachama" : "Member services",
-          body: `${greeting}\n${sw ? "Thibitisha PIN kabla ya kuona taarifa binafsi." : "Verify your PIN before viewing private information."}`,
-          buttonText: sw ? "Chagua huduma" : "Choose service",
-          footer: "🔒 Never share your password or OTP.",
-          sections: [{ rows }],
+          title: title.slice(0, 24),
+          body,
+          buttonText: this.language(
+            (await this.options.conversations?.get(remoteJid)) ?? this.emptyState("sw")
+          ) === "sw" ? "Chagua" : "Choose",
+          footer,
+          sections: [{ rows: normalizedRows }],
         },
       },
-      `${greeting}\n${rows.map((row) => row.title).join(" · ")}`
+      `${body}\n${normalizedRows.map((row) => row.title).join(" · ")}\n${footer}`
     );
+  }
+
+  private async sendPage(
+    remoteJid: string,
+    state: SupportConversationState,
+    body: string
+  ): Promise<void> {
+    const sw = this.language(state) === "sw";
+    await this.sendInteractive(
+      remoteJid,
+      {
+        replyButtons: {
+          body,
+          footer: sw ? "Msaada: HELP" : "Help: HELP",
+          buttons: [
+            { id: "BACK", text: sw ? "Nyuma" : "Back" },
+            { id: "MAIN_MENU", text: sw ? "Menyu kuu" : "Main menu" },
+          ],
+        },
+      },
+      `${body}\n${sw ? "Tuma BACK kurudi au MENU kwa menyu kuu." : "Send BACK to return or MENU for the main menu."}`
+    );
+  }
+
+  private async sendSubmenu(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    const sw = this.language(state) === "sw";
+    const menus: Partial<Record<SupportConversationState["screen"], {
+      title: string;
+      body: string;
+      rows: Array<{ id: string; title: string }>;
+    }>> = {
+      account_menu: {
+        title: sw ? "Akaunti yangu" : "My account",
+        body: sw ? "Chagua taarifa ya akaunti." : "Choose an account service.",
+        rows: [
+          { id: "DATA_PROFILE", title: sw ? "Taarifa zangu" : "My information" },
+          { id: "DATA_ACCOUNT", title: sw ? "Hali ya akaunti" : "Account status" },
+          { id: "DATA_GROUPS", title: sw ? "Uanachama wangu" : "My memberships" },
+          { id: "DATA_NOTIFICATIONS", title: sw ? "Arifa zangu" : "My notifications" },
+          { id: "HELP_REGISTRATION", title: sw ? "Taarifa za usajili" : "Registration help" },
+          { id: "HELP_ACCOUNT", title: sw ? "Msaada wa akaunti" : "Account help" },
+        ],
+      },
+      group_menu: {
+        title: sw ? "Vikundi vyangu" : "My groups",
+        body: sw ? "Taarifa za kikundi zinahitaji PIN na uanachama hai." : "Group information requires your PIN and active membership.",
+        rows: [
+          { id: "SWITCH_GROUP", title: sw ? "Chagua/badili kikundi" : "Select/switch group" },
+          { id: "DATA_GROUP_OVERVIEW", title: sw ? "Muhtasari wa kikundi" : "Group overview" },
+          { id: "DATA_GROUP_MEMBERS", title: sw ? "Wanachama" : "Group members" },
+          { id: "DATA_GROUP_CONTRIBUTIONS", title: sw ? "Michango ya kikundi" : "Group contributions" },
+          { id: "DATA_GROUP_SHARES", title: sw ? "Hisa za kikundi" : "Group shares" },
+          { id: "DATA_GROUP_LOANS", title: sw ? "Mikopo ya kikundi" : "Group loans" },
+          { id: "DATA_GROUP_REPAYMENTS", title: sw ? "Marejesho ya kikundi" : "Group repayments" },
+          { id: "DATA_GROUP_LEDGER", title: sw ? "Daftari la fedha" : "Group ledger" },
+          { id: "DATA_GROUP_ACTIVITY", title: sw ? "Shughuli za kikundi" : "Group activity" },
+          { id: "DATA_GROUP_ROLES", title: sw ? "Viongozi na majukumu" : "Group leadership" },
+        ],
+      },
+      contributions_menu: {
+        title: sw ? "Michango na akiba" : "Contributions & savings",
+        body: sw ? "Michango, akiba na hisa vinaonyeshwa tofauti." : "Contributions, savings, and shares are shown separately.",
+        rows: [
+          { id: "DATA_CONTRIBUTIONS", title: sw ? "Muhtasari/michango" : "Contribution history" },
+          { id: "DATA_SAVINGS", title: sw ? "Akiba" : "Savings" },
+          { id: "DATA_SHARES", title: sw ? "Hisa zangu" : "My shares" },
+          { id: "FILTER_DATES", title: sw ? "Chuja kwa tarehe" : "Filter by dates" },
+        ],
+      },
+      loans_menu: {
+        title: sw ? "Mikopo" : "Loans",
+        body: sw ? "Hali na salio vinafuata rekodi rasmi za kikundi." : "Status and balances come from the group's official records.",
+        rows: [
+          { id: "DATA_LOANS", title: sw ? "Maombi na mikopo" : "My loan history" },
+          { id: "DATA_LOAN_BALANCE", title: sw ? "Salio la mkopo" : "Outstanding balance" },
+          { id: "DATA_PENDING_REPAYMENTS", title: sw ? "Marejesho yanayosubiri" : "Pending repayments" },
+          { id: "HELP_LOANS", title: sw ? "Msaada wa mikopo" : "Loan help" },
+        ],
+      },
+      repayments_menu: {
+        title: sw ? "Marejesho" : "Repayments",
+        body: sw ? "Marejesho yaliyorekodiwa pekee ndiyo yanaonyeshwa kama yamelipwa." : "Only backend-recorded repayments are shown as completed.",
+        rows: [
+          { id: "DATA_REPAYMENTS", title: sw ? "Historia ya marejesho" : "Repayment history" },
+          { id: "DATA_PENDING_REPAYMENTS", title: sw ? "Yanayosubiri" : "Pending repayments" },
+          { id: "DATA_LOAN_BALANCE", title: sw ? "Salio lililobaki" : "Outstanding balance" },
+          { id: "HELP_REPAYMENTS", title: sw ? "Msaada wa marejesho" : "Repayment help" },
+        ],
+      },
+      financial_menu: {
+        title: sw ? "Historia ya fedha" : "Financial history",
+        body: sw ? "Chagua rekodi. Tumia chujio cha tarehe au ukurasa unaofuata." : "Choose a record type. Use date filters or next page.",
+        rows: [
+          { id: "DATA_CONTRIBUTIONS", title: sw ? "Historia ya michango" : "Contribution history" },
+          { id: "DATA_SHARES", title: sw ? "Historia ya hisa" : "Share history" },
+          { id: "DATA_LOANS", title: sw ? "Historia ya mikopo" : "Loan history" },
+          { id: "DATA_REPAYMENTS", title: sw ? "Historia ya marejesho" : "Repayment history" },
+          { id: "DATA_FINANCIAL_HISTORY", title: sw ? "Historia yote" : "All financial history" },
+          { id: "DATA_GROUP_LEDGER", title: sw ? "Daftari la kikundi" : "Group ledger" },
+          { id: "FILTER_DATES", title: sw ? "Chuja kwa tarehe" : "Filter by dates" },
+        ],
+      },
+      notifications_menu: {
+        title: sw ? "Taarifa na arifa" : "Notifications",
+        body: sw ? "Orodha hii ni ya akaunti yako pekee." : "This inbox belongs only to your account.",
+        rows: [
+          { id: "NOTIFICATIONS_ALL", title: sw ? "Arifa za karibuni" : "Recent notifications" },
+          { id: "NOTIFICATIONS_UNREAD", title: sw ? "Zisizosomwa" : "Unread notifications" },
+          { id: "NOTIFICATIONS_READ", title: sw ? "Zilizosomwa" : "Read notifications" },
+        ],
+      },
+      settings_menu: {
+        title: sw ? "Mipangilio" : "Settings",
+        body: sw ? "Mipangilio ya arifa haijapatikana kupitia WhatsApp." : "Notification preferences are not available through WhatsApp.",
+        rows: [
+          { id: "LANGUAGE", title: sw ? "Badilisha lugha" : "Change language" },
+          { id: "SWITCH_GROUP", title: sw ? "Badili kikundi" : "Switch group" },
+          { id: "DATA_ACCOUNT", title: sw ? "Taarifa za akaunti" : "Account information" },
+          { id: "HELP_ACCOUNT", title: sw ? "Msaada wa akaunti" : "Account help" },
+        ],
+      },
+      member_help: {
+        title: sw ? "Msaada wa mwanachama" : "Member help",
+        body: sw ? "Chagua mada au tuma ombi la msaada." : "Choose a topic or submit a support request.",
+        rows: [
+          { id: "HELP_REGISTRATION", title: sw ? "Usajili" : "Registration" },
+          { id: "HELP_ACCOUNT", title: sw ? "Akaunti" : "Account" },
+          { id: "HELP_GROUP", title: sw ? "Vikundi" : "Groups" },
+          { id: "HELP_CONTRIBUTIONS", title: sw ? "Michango" : "Contributions" },
+          { id: "HELP_LOANS", title: sw ? "Mikopo" : "Loans" },
+          { id: "HELP_REPAYMENTS", title: sw ? "Marejesho" : "Repayments" },
+          { id: "HELP_WHATSAPP", title: sw ? "Muunganisho WhatsApp" : "WhatsApp connection" },
+          { id: "SUPPORT_START", title: sw ? "Wasiliana na msaada" : "Contact support" },
+        ],
+      },
+    };
+    const menu = menus[state.screen];
+    if (!menu) {
+      await this.sendMemberMenu(remoteJid, state);
+      return;
+    }
+    await this.sendListMenu(remoteJid, menu.title, menu.body, menu.rows);
+  }
+
+  private async sendGuestPage(
+    remoteJid: string,
+    state: SupportConversationState,
+    action: string
+  ): Promise<void> {
+    const sw = this.language(state) === "sw";
+    state.returnScreen = state.screen;
+    state.screen = "guest_page";
+    const pages: Record<string, string> = {
+      GUEST_ABOUT: sw
+        ? "ℹ️ *Kuhusu VICOBA Kidigitali*\nMfumo unaunganisha akaunti za wanachama, vikundi na rekodi za shughuli za VICOBA. Taarifa zinazoonekana hutegemea uanachama na huduma zilizowezeshwa."
+        : "ℹ️ *About VICOBA Kidigitali*\nThe platform connects member accounts, groups, and VICOBA activity records. Available information depends on membership and enabled services.",
+      GUEST_SERVICES: sw
+        ? "🧰 *Huduma zetu*\n• Usimamizi wa vikundi na mikutano\n• Uanachama na majukumu ya kikundi\n• Rekodi za michango na akiba\n• Hisa\n• Maombi ya mikopo na marejesho\n• Daftari la fedha na rekodi za kikundi\n• Arifa za akaunti\n• Taarifa za akaunti ya mwanachama\nHuduma za kifedha ni za kusoma tu kupitia WhatsApp."
+        : "🧰 *Our services*\n• Group profiles and meetings\n• Membership and group roles\n• Contribution and savings records\n• Shares\n• Loan applications and repayments\n• Group ledger and activity records\n• Account notifications\n• Member account information\nWhatsApp financial services are read-only.",
+      GUEST_HOW: sw
+        ? "🪜 *Jinsi mfumo unavyofanya kazi*\n1. Fungua programu rasmi na ujisajili kwa namba yako.\n2. Thibitisha namba kwa msimbo uliotumwa.\n3. Jiunge na kikundi kupitia mwaliko halali wa kikundi.\n4. Weka PIN ya huduma ya WhatsApp ndani ya programu.\n5. Thibitisha PIN hapa kabla ya kusoma taarifa binafsi."
+        : "🪜 *How it works*\n1. Register in the official app with your phone number.\n2. Verify your phone using the code sent to you.\n3. Join a group using its valid invitation.\n4. Set a WhatsApp service PIN in the app.\n5. Verify that PIN here before viewing private information.",
+      GUEST_BENEFITS: sw
+        ? "✨ *Faida za mfumo*\nUnaweza kuona rekodi zinazopatikana kwa akaunti yako, kufuatilia taarifa za kikundi na kupokea arifa. Mfumo hauahidi faida, mikopo au matokeo ya kifedha."
+        : "✨ *Benefits*\nYou can review records available to your account, follow group information, and receive notifications. The platform does not guarantee returns, loans, or financial outcomes.",
+      GUEST_JOIN: sw
+        ? "🤝 *Jinsi ya kujiunga*\nTengeneza akaunti kwenye programu rasmi, thibitisha namba yako, kisha tumia mwaliko wa kikundi kutoka kwa kiongozi wake. Uanachama lazima uwe hai ili kuona huduma za kikundi."
+        : "🤝 *How to join*\nCreate an account in the official app, verify your phone, then use an invitation from a group leader. Active membership is required to view group services.",
+      GUEST_HELP: sw
+        ? "🆘 *Msaada*\nChagua mada kwenye menyu ya mteja au tuma HELP ukiwa ndani ya menyu yoyote. Kwa ombi la msaada, usiweke PIN, OTP au nenosiri."
+        : "🆘 *Help*\nChoose a topic from the customer menu or send HELP from any menu. Do not include your PIN, OTP, or password in a support request.",
+    };
+    await this.options.conversations?.save(remoteJid, state);
+    await this.sendPage(remoteJid, state, pages[action] ?? pages.GUEST_HELP);
+  }
+
+  private guestAction(command: string): boolean {
+    return [
+      "GUEST_ABOUT",
+      "GUEST_SERVICES",
+      "GUEST_HOW",
+      "GUEST_BENEFITS",
+      "GUEST_JOIN",
+      "GUEST_HELP",
+    ].includes(command);
+  }
+
+  private async handleGuestAction(
+    remoteJid: string,
+    command: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    if (command === "GUEST_CONTACT") {
+      await this.sendSupportTopics(remoteJid, state);
+      return;
+    }
+    await this.sendGuestPage(remoteJid, state, command);
+  }
+
+  private async handleRegistrationRedirect(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    await this.sendPage(
+      remoteJid,
+      state,
+      this.language(state) === "sw"
+        ? "📝 Usajili unafanyika kwenye programu rasmi ya VICOBA Kidigitali. Fungua programu, chagua “Jisajili”, thibitisha namba yako kwa OTP ndani ya app, kisha kamilisha taarifa na ukubali masharti. Usitume nenosiri au OTP kupitia WhatsApp."
+        : "📝 Registration is completed in the official VICOBA Kidigitali app. Open the app, choose “Register”, verify your phone with the in-app OTP, then complete your details and accept the terms. Never send your password or OTP on WhatsApp."
+    );
+  }
+
+  private navigationScreen(
+    command: string
+  ): SupportConversationState["screen"] | null {
+    const screens: Record<string, SupportConversationState["screen"]> = {
+      ACCOUNT_MENU: "account_menu",
+      GROUP_MENU: "group_menu",
+      CONTRIBUTIONS_MENU: "contributions_menu",
+      LOANS_MENU: "loans_menu",
+      REPAYMENTS_MENU: "repayments_menu",
+      FINANCIAL_MENU: "financial_menu",
+      NOTIFICATIONS_MENU: "notifications_menu",
+      SETTINGS_MENU: "settings_menu",
+      MEMBER_HELP: "member_help",
+    };
+    return screens[command] ?? null;
+  }
+
+  private async openNavigation(
+    remoteJid: string,
+    command: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    const screen = this.navigationScreen(command);
+    if (!screen) {
+      await this.sendMemberMenu(remoteJid, state);
+      return;
+    }
+    state.returnScreen = state.screen;
+    state.currentAction = null;
+    state.page = 1;
+    state.pageHasMore = false;
+    state.dateFrom = null;
+    state.dateTo = null;
+    state.screen = screen;
+    await this.saveAndReply(remoteJid, state, () =>
+      this.sendSubmenu(remoteJid, state)
+    );
+  }
+
+  private async navigateBack(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    const backToData = state.screen === "awaiting_date_filter" &&
+      state.returnScreen === "data_view";
+    if (state.screen === "awaiting_support_confirmation") {
+      state.screen = "awaiting_support_description";
+      await this.options.conversations?.save(remoteJid, state);
+      await this.sender.sendText(
+        remoteJid,
+        this.language(state) === "sw"
+          ? "Tuma maelezo ya tatizo tena, au GHAIRI kusitisha."
+          : "Send the issue description again, or CANCEL to stop."
+      );
+      return;
+    }
+    if (state.screen === "awaiting_support_description" || state.screen === "support_topics") {
+      state.supportDraft = null;
+      state.supportCategory = null;
+    }
+    state.pendingAction = null;
+    if (!backToData) state.currentAction = null;
+    if (!backToData) {
+      state.page = 1;
+      state.pageHasMore = false;
+      state.dateFrom = null;
+      state.dateTo = null;
+    }
+
+    if (state.screen === "selecting_group" && state.returnScreen) {
+      state.screen = state.returnScreen;
+      state.returnScreen = null;
+    } else if (state.screen === "guest_menu" ||
+        state.screen === "member_menu" || state.screen === "language") {
+      state.screen = this.isActiveMember(state) ? "member_menu" : "guest_menu";
+    } else if (backToData) {
+      state.screen = "data_view";
+    } else if (state.returnScreen) {
+      state.screen = state.returnScreen;
+      state.returnScreen = null;
+    } else {
+      state.screen = this.isActiveMember(state) ? "member_menu" : "guest_menu";
+    }
+    await this.saveAndReply(remoteJid, state, () =>
+      backToData
+        ? this.rerunCurrentAction(remoteJid, state)
+        : state.screen === "guest_menu"
+        ? this.sendGuestMenu(remoteJid, state)
+        : state.screen === "member_menu"
+          ? this.sendMemberMenu(remoteJid, state)
+          : this.sendSubmenu(remoteJid, state)
+    );
+  }
+
+  private async sendContextualHelp(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    const sw = this.language(state) === "sw";
+    const body = state.screen === "awaiting_pin"
+      ? (sw
+        ? "🔐 Tuma PIN ya WhatsApp yenye tarakimu 4 pekee. Usiweke nenosiri au OTP. Andika GHAIRI kusitisha."
+        : "🔐 Send only your 4-digit WhatsApp PIN. Never send your password or OTP. Type CANCEL to stop.")
+      : state.screen === "awaiting_date_filter"
+        ? (sw
+          ? "📅 Tarehe ziwe YYYY-MM-DD,YYYY-MM-DD. Tuma CLEAR_FILTER kuondoa kichujio."
+          : "📅 Use YYYY-MM-DD,YYYY-MM-DD. Send CLEAR_FILTER to remove the filter.")
+        : state.screen === "data_view"
+          ? (sw
+            ? "Tuma NEXT_PAGE kuona rekodi zinazofuata, PREVIOUS_PAGE kurudi, FILTER_DATES kuchuja, au BACK kurudi kwenye menyu."
+            : "Send NEXT_PAGE for more records, PREVIOUS_PAGE to go back, FILTER_DATES to filter, or BACK to the menu.")
+          : state.screen === "support_topics"
+            ? (sw
+              ? "Chagua aina ya tatizo kwenye menyu. Usitume PIN, OTP au nenosiri."
+              : "Choose an issue category from the menu. Never send your PIN, OTP, or password.")
+            : (sw
+              ? "Chagua kipengee kwenye menyu, tuma BACK kurudi au MENU kufungua menyu kuu."
+              : "Choose an item from the menu, send BACK to return, or MENU for the main menu.");
+    await this.sender.sendText(remoteJid, body);
+  }
+
+  private async openGroupPicker(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    state.returnScreen = state.screen;
+    if (!this.validGrant(state)) {
+      state.pendingAction = "group_menu";
+      await this.options.conversations?.save(remoteJid, state);
+      await this.promptForPin(remoteJid, state);
+      return;
+    }
+    try {
+      const groups = await this.getGroups(state);
+      if (!groups.length) {
+        await this.sendPage(
+          remoteJid,
+          state,
+          this.language(state) === "sw"
+            ? "👥 Akaunti hii haina uanachama wa kikundi unaotumika."
+            : "👥 This account has no active group memberships."
+        );
+        return;
+      }
+      state.page = 1;
+      state.pendingAction = "group_menu";
+      state.screen = "selecting_group";
+      await this.options.conversations?.save(remoteJid, state);
+      await this.sendGroupPicker(remoteJid, groups, state);
+    } catch (error) {
+      if (!(error instanceof SelfServiceError)) throw error;
+      this.options.onServiceError?.(error.code, error.status);
+      if (error.code === "SESSION_EXPIRED") {
+        state.accessToken = null;
+        state.tokenExpiresAt = null;
+        state.pendingAction = "group_menu";
+        state.screen = "member_menu";
+        await this.options.conversations?.save(remoteJid, state);
+        await this.promptForPin(remoteJid, state);
+        return;
+      }
+      await this.sendTemporaryError(remoteJid, state);
+    }
+  }
+
+  private async handleDateFilter(
+    remoteJid: string,
+    text: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    if (/^(cancel|ghairi|back|nyuma)$/i.test(text)) {
+      await this.navigateBack(remoteJid, state);
+      return;
+    }
+    const match = text.match(/^(\d{4}-\d{2}-\d{2}),(\d{4}-\d{2}-\d{2})$/);
+    if (!match || !this.validDate(match[1]) || !this.validDate(match[2]) || match[1] > match[2]) {
+      await this.sender.sendText(
+        remoteJid,
+        this.language(state) === "sw"
+          ? "⚠️ Tarehe si sahihi. Tumia YYYY-MM-DD,YYYY-MM-DD, mfano 2026-01-01,2026-01-31."
+          : "⚠️ Invalid dates. Use YYYY-MM-DD,YYYY-MM-DD, for example 2026-01-01,2026-01-31."
+      );
+      return;
+    }
+    state.dateFrom = match[1];
+    state.dateTo = match[2];
+    state.page = 1;
+    state.screen = "data_view";
+    await this.saveAndReply(remoteJid, state, () =>
+      this.rerunCurrentAction(remoteJid, state)
+    );
+  }
+
+  private validDate(value: string): boolean {
+    const parsed = new Date(`${value}T00:00:00.000Z`);
+    return !Number.isNaN(parsed.getTime()) &&
+      parsed.toISOString().slice(0, 10) === value;
+  }
+
+  private async changePage(
+    remoteJid: string,
+    state: SupportConversationState,
+    direction: 1 | -1
+  ): Promise<void> {
+    const nextPage = Math.max(1, (state.page ?? 1) + direction);
+    if (direction > 0 && !state.pageHasMore) {
+      await this.sender.sendText(
+        remoteJid,
+        this.language(state) === "sw"
+          ? "Hakuna ukurasa mwingine wa rekodi."
+          : "There are no more records."
+      );
+      return;
+    }
+    state.page = nextPage;
+    await this.saveAndReply(remoteJid, state, () =>
+      this.rerunCurrentAction(remoteJid, state)
+    );
+  }
+
+  private async rerunCurrentAction(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    if (!state.currentAction) {
+      await this.sendSubmenu(remoteJid, state);
+      return;
+    }
+    await this.handleMemberAction(
+      remoteJid,
+      this.commandForAction(state.currentAction),
+      state
+    );
+  }
+
+  private async sendSupportTopics(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    const sw = this.language(state) === "sw";
+    state.returnScreen = state.screen;
+    state.screen = "support_topics";
+    state.supportCategory = null;
+    state.supportDraft = null;
+    await this.options.conversations?.save(remoteJid, state);
+    await this.sendListMenu(
+      remoteJid,
+      sw ? "Aina ya msaada" : "Support category",
+      sw
+        ? "Chagua aina ya tatizo. Utaombwa kuthibitisha kabla ya kutuma."
+        : "Choose the issue type. You will review and confirm before submitting.",
+      [
+        { id: "SUPPORT_TOPIC_MUONEKANO", title: sw ? "Muonekano" : "Appearance" },
+        { id: "SUPPORT_TOPIC_KUFANYA_KAZI", title: sw ? "Kufanya kazi" : "Functionality" },
+        { id: "SUPPORT_TOPIC_TAARIFA", title: sw ? "Taarifa" : "Information" },
+        { id: "SUPPORT_TOPIC_NYINGINE", title: sw ? "Nyingine" : "Other" },
+      ]
+    );
+  }
+
+  private async chooseSupportTopic(
+    remoteJid: string,
+    command: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    const categories: Record<string, NonNullable<SupportConversationState["supportCategory"]>> = {
+      SUPPORT_TOPIC_MUONEKANO: "Muonekano",
+      SUPPORT_TOPIC_KUFANYA_KAZI: "Kufanya kazi",
+      SUPPORT_TOPIC_TAARIFA: "Taarifa",
+      SUPPORT_TOPIC_NYINGINE: "Nyingine",
+    };
+    const category = categories[command];
+    if (!category) {
+      await this.sendSupportTopics(remoteJid, state);
+      return;
+    }
+    if (!this.phoneFromJid(remoteJid) || !this.options.selfService) {
+      await this.sendPage(
+        remoteJid,
+        state,
+        this.language(state) === "sw"
+          ? "⚠️ Namba hii haiwezi kuunganishwa salama na ombi la msaada. Tumia sehemu ya msaada ndani ya programu rasmi."
+          : "⚠️ This number cannot be safely linked to a support request. Please use support in the official app."
+      );
+      return;
+    }
+    state.supportCategory = category;
+    state.screen = "awaiting_support_description";
+    await this.options.conversations?.save(remoteJid, state);
+    await this.sender.sendText(
+      remoteJid,
+      this.language(state) === "sw"
+        ? "✍️ Eleza tatizo kwa kifupi (hadi herufi 1000). Usitume PIN, OTP, nenosiri au taarifa za kifedha. Andika GHAIRI kusitisha."
+        : "✍️ Briefly describe the issue (up to 1,000 characters). Do not include your PIN, OTP, password, or financial details. Type CANCEL to stop."
+    );
+  }
+
+  private async handleSupportInput(
+    remoteJid: string,
+    text: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    if (/^(cancel|ghairi|no|hapana|support_cancel)$/i.test(text)) {
+      state.screen = this.isActiveMember(state) ? "member_menu" : "guest_menu";
+      state.supportCategory = null;
+      state.supportDraft = null;
+      await this.options.conversations?.save(remoteJid, state);
+      await this.sender.sendText(
+        remoteJid,
+        this.language(state) === "sw" ? "Ombi la msaada limeghairiwa." : "Support request cancelled."
+      );
+      return;
+    }
+    if (state.screen === "awaiting_support_description") {
+      const description = text.trim();
+      if (!description || description.length > 1000 ||
+          /\b(pin|otp|password|nenosiri)\b/i.test(description)) {
+        await this.sender.sendText(
+          remoteJid,
+          this.language(state) === "sw"
+            ? "⚠️ Maelezo yawe na herufi 1–1000 na yasiwe na PIN, OTP au nenosiri. Tuma maelezo yasiyo ya siri."
+            : "⚠️ Description must be 1–1,000 characters and must not contain a PIN, OTP, or password. Send a non-sensitive description."
+        );
+        return;
+      }
+      state.supportDraft = description;
+      state.screen = "awaiting_support_confirmation";
+      await this.options.conversations?.save(remoteJid, state);
+      await this.sendInteractive(
+        remoteJid,
+        {
+          replyButtons: {
+            body: this.language(state) === "sw"
+              ? `📨 Tuma ombi hili la msaada?\nAina: ${state.supportCategory}\nMaelezo: ${description}`
+              : `📨 Submit this support request?\nCategory: ${state.supportCategory}\nDescription: ${description}`,
+            footer: this.language(state) === "sw" ? "Usijumuishe taarifa za siri." : "Do not include sensitive information.",
+            buttons: [
+              { id: "SUPPORT_CONFIRM", text: this.language(state) === "sw" ? "Tuma ombi" : "Submit" },
+              { id: "SUPPORT_CANCEL", text: this.language(state) === "sw" ? "Ghairi" : "Cancel" },
+            ],
+          },
+        },
+        this.language(state) === "sw"
+          ? `Tuma SUPPORT_CONFIRM kuthibitisha:\n${description}`
+          : `Send SUPPORT_CONFIRM to confirm:\n${description}`
+      );
+      return;
+    }
+    if (!/^support_confirm$/i.test(text)) {
+      await this.sender.sendText(
+        remoteJid,
+        this.language(state) === "sw"
+          ? "Chagua Tuma ombi au Ghairi."
+          : "Choose Submit or Cancel."
+      );
+      return;
+    }
+    const phone = this.phoneFromJid(remoteJid);
+    const category = state.supportCategory;
+    const description = state.supportDraft;
+    if (!phone || !category || !description || !this.options.selfService) {
+      throw new SelfServiceError("SUPPORT_REQUEST_INCOMPLETE", 400);
+    }
+    try {
+      const result = await this.options.selfService.submitSupportReport({
+        phone,
+        category,
+        description,
+        consentToSubmit: true,
+      });
+      state.screen = this.isActiveMember(state) ? "member_menu" : "guest_menu";
+      state.supportCategory = null;
+      state.supportDraft = null;
+      await this.options.conversations?.save(remoteJid, state);
+      await this.sender.sendText(
+        remoteJid,
+        this.language(state) === "sw"
+          ? `✅ Ombi limepokelewa. Namba ya ufuatiliaji: ${result.reportId}`
+          : `✅ Support request received. Reference: ${result.reportId}`
+      );
+    } catch (error) {
+      if (!(error instanceof SelfServiceError)) throw error;
+      this.options.onServiceError?.(error.code, error.status);
+      await this.sendTemporaryError(remoteJid, state);
+    }
   }
 
   private async promptForPin(
@@ -508,8 +1268,8 @@ export class CustomerSupportBot {
     await this.sender.sendText(
       remoteJid,
       this.language(state) === "sw"
-        ? "🔒 Tuma PIN yako ya WhatsApp ya tarakimu 4 pekee ili kuendelea. Usitume nenosiri au OTP. Andika GHAIRI kusitisha."
-        : "🔒 Send only your 4-digit WhatsApp PIN to continue. Never send your password or OTP. Type CANCEL to stop."
+        ? "🔒 Thibitisha PIN yako ya WhatsApp kwa kutuma tarakimu 4 pekee. Usitume nenosiri au OTP. Andika GHAIRI kusitisha."
+        : "🔒 Verify your PIN by sending only your 4-digit WhatsApp PIN. Never send your password or OTP. Type CANCEL to stop."
     );
   }
 
@@ -520,6 +1280,7 @@ export class CustomerSupportBot {
   ): Promise<void> {
     if (/^(ghairi|cancel|menu)$/i.test(text)) {
       state.screen = "member_menu";
+      state.pendingAction = null;
       await this.saveAndReply(remoteJid, state, () =>
         this.sendMemberMenu(remoteJid, state)
       );
@@ -542,7 +1303,11 @@ export class CustomerSupportBot {
       const grant = await this.options.selfService.verifyPin(phone, text);
       state.accessToken = grant.accessToken;
       state.tokenExpiresAt = grant.expiresAt;
-      state.screen = "member_menu";
+      const pendingAction = state.pendingAction;
+      state.pendingAction = null;
+      state.screen = pendingAction
+        ? (state.returnScreen ?? "member_menu")
+        : "member_menu";
       await this.options.conversations?.save(remoteJid, state);
       await this.sender.sendText(
         remoteJid,
@@ -550,7 +1315,14 @@ export class CustomerSupportBot {
           ? "✅ Umefanikiwa kuthibitisha PIN. Kipindi hiki cha kusoma taarifa kitaisha baada ya dakika 15."
           : "✅ PIN verified. This read-only session expires after 15 minutes."
       );
-      await this.sendMemberMenu(remoteJid, state);
+      if (pendingAction && pendingAction !== "group_menu") {
+        const command = this.commandForAction(pendingAction);
+        if (command) await this.handleMemberAction(remoteJid, command, state);
+      } else if (pendingAction === "group_menu") {
+        await this.openGroupPicker(remoteJid, state);
+      } else {
+        await this.sendMemberMenu(remoteJid, state);
+      }
     } catch (error) {
       if (!(error instanceof SelfServiceError)) throw error;
       this.options.onServiceError?.(error.code, error.status);
@@ -581,47 +1353,22 @@ export class CustomerSupportBot {
       await this.sendMemberMenu(remoteJid, state);
       return;
     }
+    if (state.currentAction !== action) {
+      state.page = 1;
+      state.pageHasMore = false;
+    }
     if (!this.validGrant(state)) {
+      state.returnScreen = state.screen;
       state.screen = "member_menu";
       state.accessToken = null;
       state.tokenExpiresAt = null;
+      state.pendingAction = action;
       await this.options.conversations?.save(remoteJid, state);
-      await this.sender.sendText(
-        remoteJid,
-        this.language(state) === "sw"
-          ? "🔒 Kipindi kimeisha. Thibitisha PIN yako tena kwa kuchagua “Thibitisha PIN ya WhatsApp”."
-          : "🔒 Your session has expired. Verify your PIN again to continue."
-      );
+      await this.promptForPin(remoteJid, state);
       return;
     }
     if (action === "groups") {
-      let groups: SupportGroup[];
-      try {
-        groups = await this.getGroups(state);
-      } catch (error) {
-        if (!(error instanceof SelfServiceError)) throw error;
-        this.options.onServiceError?.(error.code, error.status);
-        if (error.code === "SESSION_EXPIRED") {
-          state.accessToken = null;
-          state.tokenExpiresAt = null;
-          await this.options.conversations?.save(remoteJid, state);
-        }
-        await this.sendTemporaryError(remoteJid, state);
-        return;
-      }
-      if (!groups.length) {
-        await this.sender.sendText(
-          remoteJid,
-          this.language(state) === "sw"
-            ? "👥 Akaunti hii haijaunganishwa kwenye kikundi kinachotumika."
-            : "👥 This account has no active group membership."
-        );
-        return;
-      }
-      state.pendingAction = null;
-      state.screen = "group_menu";
-      await this.options.conversations?.save(remoteJid, state);
-      await this.sendGroupPicker(remoteJid, groups, state);
+      await this.sendMemberData(remoteJid, state, action);
       return;
     }
     if (action === "profile") {
@@ -641,7 +1388,11 @@ export class CustomerSupportBot {
       if (error.code === "SESSION_EXPIRED") {
         state.accessToken = null;
         state.tokenExpiresAt = null;
+        state.pendingAction = action;
+        state.screen = "member_menu";
         await this.options.conversations?.save(remoteJid, state);
+        await this.promptForPin(remoteJid, state);
+        return;
       }
       await this.sendTemporaryError(remoteJid, state);
       return;
@@ -661,8 +1412,9 @@ export class CustomerSupportBot {
       await this.sendMemberData(remoteJid, state, action, groups[0].id);
       return;
     }
+    state.returnScreen = state.screen;
     state.pendingAction = action;
-    state.screen = "group_menu";
+    state.screen = "selecting_group";
     await this.options.conversations?.save(remoteJid, state);
     await this.sendGroupPicker(remoteJid, groups, state);
   }
@@ -681,13 +1433,48 @@ export class CustomerSupportBot {
       );
       return;
     }
+    let groups: SupportGroup[];
+    try {
+      groups = await this.getGroups(state);
+    } catch (error) {
+      if (!(error instanceof SelfServiceError)) throw error;
+      this.options.onServiceError?.(error.code, error.status);
+      if (error.code === "SESSION_EXPIRED") {
+        state.accessToken = null;
+        state.tokenExpiresAt = null;
+        state.pendingAction = "group_menu";
+        state.screen = "member_menu";
+        await this.options.conversations?.save(remoteJid, state);
+        await this.promptForPin(remoteJid, state);
+        return;
+      }
+      await this.sendTemporaryError(remoteJid, state);
+      return;
+    }
+    const selectedGroup = groups.find((group) => group.id === groupId);
+    if (!selectedGroup) {
+      await this.sender.sendText(
+        remoteJid,
+        this.language(state) === "sw"
+          ? "⚠️ Uanachama wa kikundi hiki haupatikani tena. Chagua kikundi hai kutoka kwenye orodha."
+          : "⚠️ This group is no longer an active membership. Choose an active group from the list."
+      );
+      await this.openGroupPicker(remoteJid, state);
+      return;
+    }
     const pendingAction = state.pendingAction;
     state.selectedGroupId = groupId;
     state.pendingAction = null;
-    state.screen = "member_menu";
+    state.screen = state.returnScreen ?? "member_menu";
     await this.options.conversations?.save(remoteJid, state);
-    if (pendingAction) {
+    if (pendingAction === "group_menu") {
+      state.screen = "group_menu";
+      await this.options.conversations?.save(remoteJid, state);
+      await this.sendSubmenu(remoteJid, state);
+    } else if (pendingAction && pendingAction !== "groups") {
       await this.sendMemberData(remoteJid, state, pendingAction, groupId);
+    } else if (pendingAction === "groups") {
+      await this.sendMemberData(remoteJid, state, "groups");
     } else {
       await this.sender.sendText(
         remoteJid,
@@ -716,15 +1503,23 @@ export class CustomerSupportBot {
   ): Promise<void> {
     const sw = this.language(state) === "sw";
     const title = sw ? "Chagua kikundi" : "Choose a group";
+    const page = Math.max(1, state.page ?? 1);
+    const start = (page - 1) * GROUP_PAGE_SIZE;
+    const visibleGroups = groups.slice(start, start + GROUP_PAGE_SIZE);
+    const hasPrevious = page > 1;
+    const hasNext = start + GROUP_PAGE_SIZE < groups.length;
     await this.sendInteractive(
       remoteJid,
       {
         list: {
           title,
-          body: sw ? "Taarifa zitaombwa kwa kikundi hiki pekee." : "Data will be requested only for the selected group.",
+          body: sw
+            ? `Taarifa zitaombwa kwa kikundi hiki pekee. Ukurasa ${page}. Tuma BACK kurudi.`
+            : `Data will be requested only for the selected group. Page ${page}. Send BACK to return.`,
           buttonText: sw ? "Vikundi" : "Groups",
+          footer: sw ? "Tuma BACK kurudi kwenye menyu." : "Send BACK to return to the menu.",
           sections: [{
-            rows: groups.map((group) => ({
+            rows: visibleGroups.map((group) => ({
               id: group.id,
               title: group.name.slice(0, 24),
               description: this.roleLabel(group.role, sw),
@@ -732,8 +1527,65 @@ export class CustomerSupportBot {
           }],
         },
       },
-      `${title}:\n${groups.map((group) => `${group.name}: ${group.id}`).join("\n")}`
+      `${title}:\n${visibleGroups.map((group) => `${group.name}: ${group.id}`).join("\n")}`
     );
+    if (hasPrevious || hasNext) {
+      const buttons = [];
+      if (hasPrevious) {
+        buttons.push({ id: "GROUPS_PREVIOUS_PAGE", text: sw ? "Vilivyotangulia" : "Previous groups" });
+      }
+      if (hasNext) {
+        buttons.push({ id: "GROUPS_NEXT_PAGE", text: sw ? "Vingine" : "More groups" });
+      }
+      buttons.push({ id: "BACK", text: sw ? "Nyuma" : "Back" });
+      await this.sendInteractive(
+        remoteJid,
+        {
+          replyButtons: {
+            body: sw ? `Ukurasa ${page} wa vikundi.` : `Group page ${page}.`,
+            buttons,
+          },
+        },
+        `${sw ? "Vikundi" : "Groups"} · ${page}${hasNext ? ` · ${sw ? "Tuma GROUPS_NEXT_PAGE" : "Send GROUPS_NEXT_PAGE"}` : ""}`
+      );
+    }
+  }
+
+  private async changeGroupPage(
+    remoteJid: string,
+    state: SupportConversationState,
+    direction: 1 | -1
+  ): Promise<void> {
+    try {
+      const groups = await this.getGroups(state);
+      const pageCount = Math.max(1, Math.ceil(groups.length / GROUP_PAGE_SIZE));
+      const nextPage = (state.page ?? 1) + direction;
+      if (nextPage < 1 || nextPage > pageCount) {
+        await this.sender.sendText(
+          remoteJid,
+          this.language(state) === "sw"
+            ? "Hakuna vikundi vingine kwenye mwelekeo huo."
+            : "There are no more groups in that direction."
+        );
+        return;
+      }
+      state.page = nextPage;
+      await this.options.conversations?.save(remoteJid, state);
+      await this.sendGroupPicker(remoteJid, groups, state);
+    } catch (error) {
+      if (!(error instanceof SelfServiceError)) throw error;
+      this.options.onServiceError?.(error.code, error.status);
+      if (error.code === "SESSION_EXPIRED") {
+        state.accessToken = null;
+        state.tokenExpiresAt = null;
+        state.pendingAction = "group_menu";
+        state.screen = "member_menu";
+        await this.options.conversations?.save(remoteJid, state);
+        await this.promptForPin(remoteJid, state);
+        return;
+      }
+      await this.sendTemporaryError(remoteJid, state);
+    }
   }
 
   private async sendMemberData(
@@ -755,27 +1607,75 @@ export class CustomerSupportBot {
       );
       return;
     }
+    state.currentAction = action;
+    if (state.screen !== "data_view") {
+      state.returnScreen = state.screen;
+    }
+    state.screen = "data_view";
+    state.page = Math.max(1, state.page ?? 1);
+    await this.options.conversations?.save(remoteJid, state);
     try {
       const result = await this.options.selfService.memberData<Record<string, unknown>>(
         state.accessToken!,
         action,
-        groupId
+        groupId,
+        {
+          page: state.page,
+          ...(state.dateFrom ? { from: state.dateFrom } : {}),
+          ...(state.dateTo ? { to: state.dateTo } : {}),
+          notificationFilter: state.notificationFilter ?? "all",
+        }
       );
-      await this.sender.sendText(remoteJid, this.formatMemberData(action, result, state));
+      const payload = result && typeof result === "object"
+        ? result as Record<string, unknown>
+        : {};
+      const page = payload.page && typeof payload.page === "object"
+        ? payload.page as Record<string, unknown>
+        : null;
+      state.pageHasMore = page?.hasMore === true;
+      await this.options.conversations?.save(remoteJid, state);
+      const formatted = this.formatMemberData(action, result, state);
+      const pageLabel = page
+        ? `\n\n${this.language(state) === "sw" ? "Ukurasa" : "Page"} ${String(page.page ?? state.page)}`
+        : "";
+      const filterLabel = state.dateFrom || state.dateTo
+        ? `\n${this.language(state) === "sw" ? "Kipindi" : "Dates"}: ${state.dateFrom ?? "…"} – ${state.dateTo ?? "…"}`
+        : "";
+      const body = `${formatted}${pageLabel}${filterLabel}`.slice(0, 3500);
+      if (page) {
+        const sw = this.language(state) === "sw";
+        const buttons = [];
+        if ((state.page ?? 1) > 1) {
+          buttons.push({ id: "PREVIOUS_PAGE", text: sw ? "Iliyotangulia" : "Previous" });
+        }
+        if (state.pageHasMore) {
+          buttons.push({ id: "NEXT_PAGE", text: sw ? "Inayofuata" : "Next" });
+        }
+        buttons.push({ id: "BACK", text: sw ? "Nyuma" : "Back" });
+        await this.sendInteractive(
+          remoteJid,
+          {
+            replyButtons: {
+              body,
+              footer: sw ? "MENU: menyu kuu · HELP: msaada" : "MENU: main menu · HELP: help",
+              buttons,
+            },
+          },
+          `${body}\n${sw ? "Tuma BACK kurudi." : "Send BACK to return."}`
+        );
+      } else {
+        await this.sendPage(remoteJid, state, body);
+      }
     } catch (error) {
       if (!(error instanceof SelfServiceError)) throw error;
       this.options.onServiceError?.(error.code, error.status);
       if (error.code === "SESSION_EXPIRED") {
         state.accessToken = null;
         state.tokenExpiresAt = null;
+        state.pendingAction = action;
         state.screen = "member_menu";
         await this.options.conversations?.save(remoteJid, state);
-        await this.sender.sendText(
-          remoteJid,
-          this.language(state) === "sw"
-            ? "🔒 Kipindi kimeisha. Thibitisha PIN yako tena."
-            : "🔒 Your session expired. Please verify your PIN again."
-        );
+        await this.promptForPin(remoteJid, state);
         return;
       }
       if (error.code === "GROUP_ACCESS_DENIED") {
@@ -815,6 +1715,100 @@ export class CustomerSupportBot {
         ? `${sw ? "👥 *Vikundi vyako*" : "👥 *Your groups*"}\n${groups.map((group) => `• ${group.name} — ${this.roleLabel(group.role, sw)}`).join("\n")}`
         : (sw ? "👥 Huna uanachama wa kikundi unaotumika." : "👥 You have no active group memberships.");
     }
+    if (action === "account") {
+      return sw
+        ? `🪪 *Hali ya akaunti*\nAkaunti: ${this.statusLabel(data.status, true)}\nUthibitishaji wa utambulisho: ${this.statusLabel(data.identityStatus, true)}\nNamba imethibitishwa: ${data.phoneVerifiedAt ? "Ndiyo" : "Hapana"}\nUsajili: ${String(data.registeredAt ?? "—")}`
+        : `🪪 *Account status*\nAccount: ${this.statusLabel(data.status, false)}\nIdentity verification: ${this.statusLabel(data.identityStatus, false)}\nPhone verified: ${data.phoneVerifiedAt ? "Yes" : "No"}\nRegistered: ${String(data.registeredAt ?? "—")}`;
+    }
+    if (action === "notifications") {
+      const records = Array.isArray(data.records)
+        ? data.records as Array<Record<string, unknown>>
+        : [];
+      return `${sw ? "🔔 *Arifa zako*" : "🔔 *Your notifications*"}\n${records.length
+        ? records.map((entry) => `• ${String(entry.title ?? (sw ? "Arifa" : "Notification"))} — ${String(entry.body ?? "")} · ${String(entry.createdAt ?? "")}`).join("\n")
+        : (sw ? "Hakuna arifa kwenye kichujio hiki." : "No notifications match this filter.")}`;
+    }
+    if (action === "savings") {
+      const records = Array.isArray(data.records)
+        ? data.records as Array<Record<string, unknown>>
+        : [];
+      return `${sw ? "🏦 *Akiba zako*" : "🏦 *Your savings*"}\n${records.length
+        ? records.map((entry) => `• ${this.statusLabel(entry.status, sw)}: ${this.formatCurrency(entry.total)} TZS (${String(entry.records ?? 0)} ${sw ? "rekodi" : "records"})`).join("\n")
+        : (sw ? "Hakuna rekodi za akiba." : "No savings records.")}`;
+    }
+    if (action === "loan_balance" || action === "pending_repayments") {
+      const records = Array.isArray(data.records)
+        ? data.records as Array<Record<string, unknown>>
+        : [];
+      const heading = action === "loan_balance"
+        ? (sw ? "💳 *Salio la mikopo*" : "💳 *Loan balance*")
+        : (sw ? "⏳ *Marejesho yanayosubiri*" : "⏳ *Pending repayments*");
+      const balance = `${sw ? "Salio lote" : "Total outstanding"}: ${this.formatCurrency(data.outstandingBalance)} TZS`;
+      const lines = records.map((entry) =>
+        `• ${String(entry.due_date ?? "—")}: ${this.formatCurrency(entry.outstanding)} TZS`
+      );
+      return `${heading}\n${balance}${lines.length ? `\n${lines.join("\n")}` : ""}`;
+    }
+    if (action === "group_overview") {
+      return sw
+        ? `👥 *Muhtasari wa kikundi*\nJina: ${String(data.name ?? "—")}\nWanachama: ${String(data.member_count ?? "—")}\nFedha: ${String(data.currency ?? "TZS")}\nMkutano wa mwisho: ${String(data.last_meeting_date ?? "—")}`
+        : `👥 *Group overview*\nName: ${String(data.name ?? "—")}\nMembers: ${String(data.member_count ?? "—")}\nCurrency: ${String(data.currency ?? "TZS")}\nLast meeting: ${String(data.last_meeting_date ?? "—")}`;
+    }
+    if (action === "group_contributions" || action === "group_shares" ||
+        action === "group_loans" || action === "group_repayments") {
+      const records = Array.isArray(data.records)
+        ? data.records as Array<Record<string, unknown>>
+        : [];
+      const title = action === "group_contributions"
+        ? (sw ? "Michango ya kikundi" : "Group contributions")
+        : action === "group_shares"
+          ? (sw ? "Hisa za kikundi" : "Group shares")
+          : action === "group_loans"
+            ? (sw ? "Mikopo ya kikundi" : "Group loans")
+            : (sw ? "Marejesho ya kikundi" : "Group repayments");
+      const lines = records.map((entry) => {
+        const status = this.statusLabel(entry.status, sw);
+        const metric = entry.total ?? entry.value ?? entry.requested_amount ??
+          entry.applications ?? entry.records ?? entry.shares ?? "—";
+        return `• ${status}: ${this.formatCurrency(metric)}`;
+      });
+      const balance = data.outstandingBalance !== undefined
+        ? `\n${sw ? "Salio linalosubiri" : "Outstanding"}: ${this.formatCurrency(data.outstandingBalance)} TZS`
+        : "";
+      return `📊 *${title}*${balance}\n${lines.length ? lines.join("\n") : (sw ? "Hakuna rekodi." : "No records.")}`;
+    }
+    if (action === "group_ledger") {
+      const entries = Array.isArray(data.entries)
+        ? data.entries as Array<Record<string, unknown>>
+        : [];
+      const totals = data.totals && typeof data.totals === "object"
+        ? data.totals as Record<string, unknown>
+        : {};
+      return `${sw ? "📚 *Daftari la fedha*" : "📚 *Group ledger*"}\n${sw ? "Jumla ya miamala" : "Totals"}: ${this.formatCurrency(totals.totalDebits)} / ${this.formatCurrency(totals.totalCredits)} ${String(data.currency ?? "TZS")}\n${entries.length
+        ? entries.map((entry) => `• ${String(entry.createdAt ?? "")} · ${this.formatCurrency(entry.amount)} ${String(data.currency ?? "TZS")} · ${this.statusLabel(entry.status, sw)}`).join("\n")
+        : (sw ? "Hakuna miamala kwenye kipindi hiki." : "No ledger entries for this period.")}`;
+    }
+    if (action === "group_members" || action === "group_roles" || action === "group_activity" ||
+        action === "financial_history") {
+      const records = Array.isArray(data.records)
+        ? data.records as Array<Record<string, unknown>>
+        : [];
+      const heading = action === "group_members"
+        ? (sw ? "Wanachama wa kikundi" : "Group members")
+        : action === "group_roles"
+          ? (sw ? "Viongozi na majukumu" : "Group roles")
+          : action === "group_activity"
+            ? (sw ? "Shughuli za kikundi" : "Group activity")
+            : (sw ? "Historia ya fedha" : "Financial history");
+      return `📋 *${heading}*\n${records.length
+        ? records.map((entry) => {
+            const name = entry.fullName ?? entry.label ?? entry.kind ?? entry.type ?? "—";
+            const role = entry.role ? ` · ${this.roleLabel(String(entry.role), sw)}` : "";
+            const amount = entry.amount !== undefined ? ` · ${this.formatCurrency(entry.amount)} TZS` : "";
+            return `• ${String(entry.createdAt ?? entry.joinedAt ?? "")} ${String(name)}${role}${amount}`;
+          }).join("\n")
+        : (sw ? "Hakuna rekodi." : "No records.")}`;
+    }
     if (action === "contributions") {
       const totals = data.totals && typeof data.totals === "object"
         ? data.totals as Record<string, unknown>
@@ -840,12 +1834,16 @@ export class CustomerSupportBot {
         : `📊 *Your shares*\nRecorded shares: ${this.formatCurrency(totals.recorded_shares)}\nPending shares: ${this.formatCurrency(totals.pending_shares)}\nRecorded value: ${this.formatCurrency(totals.recorded_total)} TZS\n\n${records.length ? records.map((entry) => `• ${this.formatCurrency(entry.shares)} shares · ${this.formatCurrency(entry.total)} TZS · ${this.statusLabel(entry.status, false)}`).join("\n") : "No share records."}`;
     }
     if (action === "loans") {
-      const loans = Array.isArray(data) ? data as Array<Record<string, unknown>> : [];
+      const loans = Array.isArray(data.records)
+        ? data.records as Array<Record<string, unknown>>
+        : [];
       return `${sw ? "📄 *Mikopo yako*" : "📄 *Your loans*"}\n${loans.length
         ? loans.map((loan) => `• ${this.formatCurrency(loan.amount)} TZS · ${this.statusLabel(loan.status, sw)}${loan.remaining_balance !== null && loan.remaining_balance !== undefined ? ` · ${sw ? "Salio" : "Balance"} ${this.formatCurrency(loan.remaining_balance)} TZS` : ""}`).join("\n")
         : (sw ? "Hakuna maombi ya mkopo." : "No loan applications.")}`;
     }
-    const repayments = Array.isArray(data) ? data as Array<Record<string, unknown>> : [];
+    const repayments = Array.isArray(data.records)
+      ? data.records as Array<Record<string, unknown>>
+      : [];
     return `${sw ? "🧾 *Marejesho yako*" : "🧾 *Your repayments*"}\n${repayments.length
       ? repayments.map((repayment) => `• ${this.formatCurrency(repayment.amount)} TZS · ${this.statusLabel(repayment.status, sw)}`).join("\n")
       : (sw ? "Hakuna marejesho yaliyorekodiwa." : "No repayments have been recorded.")}`;
@@ -933,13 +1931,55 @@ export class CustomerSupportBot {
   private memberAction(command: string): MemberDataAction | null {
     const actions: Record<string, MemberDataAction> = {
       DATA_PROFILE: "profile",
+      DATA_ACCOUNT: "account",
       DATA_GROUPS: "groups",
       DATA_SHARES: "shares",
       DATA_CONTRIBUTIONS: "contributions",
+      DATA_SAVINGS: "savings",
       DATA_LOANS: "loans",
       DATA_REPAYMENTS: "repayments",
+      DATA_PENDING_REPAYMENTS: "pending_repayments",
+      DATA_LOAN_BALANCE: "loan_balance",
+      DATA_FINANCIAL_HISTORY: "financial_history",
+      DATA_NOTIFICATIONS: "notifications",
+      DATA_GROUP_OVERVIEW: "group_overview",
+      DATA_GROUP_MEMBERS: "group_members",
+      DATA_GROUP_ROLES: "group_roles",
+      DATA_GROUP_ACTIVITY: "group_activity",
+      DATA_GROUP_CONTRIBUTIONS: "group_contributions",
+      DATA_GROUP_SHARES: "group_shares",
+      DATA_GROUP_LOANS: "group_loans",
+      DATA_GROUP_REPAYMENTS: "group_repayments",
+      DATA_GROUP_LEDGER: "group_ledger",
     };
     return actions[command] ?? null;
+  }
+
+  private commandForAction(action: MemberDataAction): string {
+    const commands: Record<MemberDataAction, string> = {
+      profile: "DATA_PROFILE",
+      account: "DATA_ACCOUNT",
+      groups: "DATA_GROUPS",
+      shares: "DATA_SHARES",
+      contributions: "DATA_CONTRIBUTIONS",
+      savings: "DATA_SAVINGS",
+      loans: "DATA_LOANS",
+      repayments: "DATA_REPAYMENTS",
+      pending_repayments: "DATA_PENDING_REPAYMENTS",
+      loan_balance: "DATA_LOAN_BALANCE",
+      financial_history: "DATA_FINANCIAL_HISTORY",
+      notifications: "DATA_NOTIFICATIONS",
+      group_overview: "DATA_GROUP_OVERVIEW",
+      group_members: "DATA_GROUP_MEMBERS",
+      group_roles: "DATA_GROUP_ROLES",
+      group_activity: "DATA_GROUP_ACTIVITY",
+      group_contributions: "DATA_GROUP_CONTRIBUTIONS",
+      group_shares: "DATA_GROUP_SHARES",
+      group_loans: "DATA_GROUP_LOANS",
+      group_repayments: "DATA_GROUP_REPAYMENTS",
+      group_ledger: "DATA_GROUP_LEDGER",
+    };
+    return commands[action];
   }
 
   private formatCurrency(value: unknown): string {

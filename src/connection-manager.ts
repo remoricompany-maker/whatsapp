@@ -20,6 +20,7 @@ import {
   saveQr,
   setConnectionStatus,
   setDesiredState,
+  type ConnectionStatus,
 } from "./connection-state.js";
 import type { ServiceConfig } from "./config.js";
 import type { EncryptedEnvelope } from "./crypto.js";
@@ -40,6 +41,11 @@ import {
 } from "./support-bot.js";
 import { SqlSupportConversationStore } from "./conversation-store.js";
 import { WhatsAppSelfServiceClient } from "./self-service-client.js";
+import {
+  recordOperationalEvent,
+  type OperationalEventDetails,
+  type OperationalEventType,
+} from "./operational-events.js";
 
 type SocketFactory = typeof makeWASocket;
 
@@ -52,6 +58,7 @@ export class ConnectionManager implements MessageSender {
   private starting = false;
   private desiredConnected = false;
   private generation = 0;
+  private lastReportedStatus: ConnectionStatus | null = null;
   private readonly supportBot: CustomerSupportBot;
 
   constructor(
@@ -63,7 +70,7 @@ export class ConnectionManager implements MessageSender {
     private readonly socketFactory: SocketFactory = makeWASocket
   ) {
     this.supportBot = new CustomerSupportBot(
-      new SqlInboundMessageStore(pool, config.accountId),
+      new SqlInboundMessageStore(pool, config.accountId, logger),
       this,
       {
         conversations: new SqlSupportConversationStore(
@@ -98,12 +105,13 @@ export class ConnectionManager implements MessageSender {
   async initialize(): Promise<void> {
     await ensureConnectionState(this.pool, this.config.accountId);
     const state = await getConnectionState(this.pool, this.config.accountId, this.envelope);
+    this.lastReportedStatus = state.status;
     this.desiredConnected = state.desiredState === "connected";
     if (this.desiredConnected) {
       this.logger.info("🔄 Restoring saved WhatsApp connection.");
       await this.ensureSocket();
     } else {
-      await setConnectionStatus(this.pool, this.config.accountId, "disconnected");
+      await this.setOperationalStatus("disconnected");
     }
   }
 
@@ -135,7 +143,7 @@ export class ConnectionManager implements MessageSender {
     this.desiredConnected = false;
     await clearQr(this.pool, this.config.accountId);
     await this.teardownSocket();
-    await setConnectionStatus(this.pool, this.config.accountId, "disconnected");
+    await this.setOperationalStatus("disconnected");
     await recordAudit(this.pool, this.envelope, {
       actorUserId,
       action: "connection.disconnect",
@@ -159,7 +167,7 @@ export class ConnectionManager implements MessageSender {
     await this.teardownSocket();
     await this.authState.clearSession();
     await clearConnectedIdentity(this.pool, this.config.accountId);
-    await setConnectionStatus(this.pool, this.config.accountId, "logged_out");
+    await this.setOperationalStatus("logged_out");
     await recordAudit(this.pool, this.envelope, {
       actorUserId,
       action: "connection.logout",
@@ -232,7 +240,7 @@ export class ConnectionManager implements MessageSender {
         this.config.lockTtlMs
       );
       if (!lock) {
-        await setConnectionStatus(this.pool, this.config.accountId, "waiting_for_lock");
+        await this.setOperationalStatus("waiting_for_lock");
         this.ensureLockPolling();
         return;
       }
@@ -360,6 +368,7 @@ export class ConnectionManager implements MessageSender {
       { delayMs },
       "WhatsApp itaunganisha upya baada ya kuanzisha socket upya."
     );
+    void this.recordEvent("connection_restart");
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (generation !== this.generation || !this.desiredConnected) return;
@@ -402,12 +411,12 @@ export class ConnectionManager implements MessageSender {
         dataUrl,
         new Date(Date.now() + this.config.qrTtlMs)
       );
-      await setConnectionStatus(this.pool, this.config.accountId, "connecting");
+      await this.setOperationalStatus("connecting");
       return;
     }
 
     if (update.connection === "connecting") {
-      await setConnectionStatus(this.pool, this.config.accountId, "connecting");
+      await this.setOperationalStatus("connecting");
       return;
     }
 
@@ -421,6 +430,7 @@ export class ConnectionManager implements MessageSender {
         jid ?? "pending",
         phone
       );
+      await this.recordStatusTransition("connected");
       await this.authState.saveCreds();
       this.logger.info({ hasJid: Boolean(jid) }, "✅ WhatsApp is connected.");
       return;
@@ -434,7 +444,7 @@ export class ConnectionManager implements MessageSender {
         "WhatsApp connection closed while validating the session."
       );
       await clearQr(this.pool, this.config.accountId);
-      await setConnectionStatus(this.pool, this.config.accountId, "reconnecting", {
+      await this.setOperationalStatus("reconnecting", {
         errorCode: statusCode === null ? null : String(statusCode),
         lastDisconnectedAt: true,
       });
@@ -489,7 +499,7 @@ export class ConnectionManager implements MessageSender {
     statusCode: number | null,
     retryCount?: number
   ): Promise<void> {
-    await setConnectionStatus(this.pool, this.config.accountId, decision.status, {
+    await this.setOperationalStatus(decision.status, {
       errorCode: statusCode === null ? null : String(statusCode),
       retryCount,
       lastDisconnectedAt: true,
@@ -544,11 +554,7 @@ export class ConnectionManager implements MessageSender {
           this.logger.warn("WhatsApp connection lock was lost");
           void this.teardownSocket().then(async () => {
             if (!this.desiredConnected) return;
-            await setConnectionStatus(
-              this.pool,
-              this.config.accountId,
-              "waiting_for_lock"
-            );
+            await this.setOperationalStatus("waiting_for_lock");
             this.ensureLockPolling();
           }).catch(() => {
             this.logger.error("WhatsApp haikuweza kusubiri lock ya muunganisho.");
@@ -591,5 +597,48 @@ export class ConnectionManager implements MessageSender {
     const local = jid.split("@")[0]?.split(":")[0] ?? "";
     if (/^255[67]\d{8}$/.test(local)) return `+${local}`;
     return null;
+  }
+
+  private async setOperationalStatus(
+    status: ConnectionStatus,
+    patch: {
+      errorCode?: string | null;
+      retryCount?: number;
+      lastDisconnectedAt?: boolean;
+    } = {}
+  ): Promise<void> {
+    await setConnectionStatus(this.pool, this.config.accountId, status, patch);
+    await this.recordStatusTransition(status, patch.errorCode);
+  }
+
+  private async recordStatusTransition(
+    status: ConnectionStatus,
+    errorCode?: string | null
+  ): Promise<void> {
+    if (this.lastReportedStatus === status) return;
+    this.lastReportedStatus = status;
+    await this.recordEvent("connection_transition", {
+      status,
+      errorCode: errorCode ?? null,
+    });
+  }
+
+  private async recordEvent(
+    eventType: OperationalEventType,
+    details: OperationalEventDetails = {}
+  ): Promise<void> {
+    try {
+      await recordOperationalEvent(
+        this.pool,
+        this.config.accountId,
+        eventType,
+        details
+      );
+    } catch (error) {
+      this.logger.error(
+        { err: error, eventType },
+        "WhatsApp operational event could not be recorded."
+      );
+    }
   }
 }
