@@ -74,6 +74,7 @@ export function createApp(input: {
   const app = express();
   const { config, pool, envelope, manager, queue } = input;
 
+  app.set("trust proxy", 1);
   app.disable("x-powered-by");
   app.use(
     express.json({

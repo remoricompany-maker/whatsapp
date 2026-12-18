@@ -4,7 +4,7 @@ Independent TypeScript service for WhatsApp Web QR authentication and durable no
 
 ## Hosting requirements
 
-Deploy this service on an always-running Railway plan. Railway serverless-style sleep or scaling to zero will invalidate the live WebSocket session. Run exactly one replica. Use Railway private PostgreSQL and private networking for backend-to-service traffic.
+Deploy this service on an always-running Railway plan. Railway serverless-style sleep or scaling to zero will invalidate the live WebSocket session. Run exactly one replica. The HTTP API trusts one Railway proxy hop so rate limiting can use the forwarded client IP; keep it behind Railway's proxy. Use Railway private PostgreSQL and private networking for backend-to-service traffic.
 
 ## Deploy on Railway
 

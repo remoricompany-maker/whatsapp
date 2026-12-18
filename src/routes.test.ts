@@ -77,6 +77,16 @@ test("internal endpoints require the service token", async () => {
   assert.equal(body.data.status, "disconnected");
 });
 
+test("internal endpoints accept Railway forwarded client IP headers", async () => {
+  const response = await fetch(`${baseUrl}/internal/v1/connection/status`, {
+    headers: {
+      "x-service-token": serviceToken,
+      "x-forwarded-for": "203.0.113.10",
+    },
+  });
+  assert.equal(response.status, 200);
+});
+
 test("preserves OTP purpose when queuing a member verification message", async () => {
   const response = await fetch(`${baseUrl}/internal/v1/messages`, {
     method: "POST",
