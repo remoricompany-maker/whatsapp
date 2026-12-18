@@ -26,6 +26,7 @@ const messageSchema = z.object({
       groupName: z.string().max(160).optional(),
       title: z.string().max(160).optional(),
       status: z.string().max(120).optional(),
+      purpose: z.enum(["verify_phone", "reset_password"]).optional(),
     })
     .default({}),
   metadata: z.record(z.string(), z.unknown()).optional(),

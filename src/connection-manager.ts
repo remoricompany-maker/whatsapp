@@ -23,9 +23,11 @@ import {
 } from "./connection-state.js";
 import type { ServiceConfig } from "./config.js";
 import type { EncryptedEnvelope } from "./crypto.js";
+import { SqlInboundMessageStore } from "./inbound-message-store.js";
 import type { ServiceLogger } from "./logger.js";
 import type { MessageSender } from "./message-queue.js";
 import { classifyDisconnect, SendFailure, type DisconnectAction } from "./retry.js";
+import { CustomerSupportBot, extractSupportMessageText } from "./support-bot.js";
 
 type SocketFactory = typeof makeWASocket;
 
@@ -34,9 +36,11 @@ export class ConnectionManager implements MessageSender {
   private lock: ConnectionLock | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private lockPollTimer: NodeJS.Timeout | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
   private starting = false;
   private desiredConnected = false;
   private generation = 0;
+  private readonly supportBot: CustomerSupportBot;
 
   constructor(
     private readonly config: ServiceConfig,
@@ -45,7 +49,12 @@ export class ConnectionManager implements MessageSender {
     private readonly logger: ServiceLogger,
     private readonly authState: ManagedAuthState,
     private readonly socketFactory: SocketFactory = makeWASocket
-  ) {}
+  ) {
+    this.supportBot = new CustomerSupportBot(
+      new SqlInboundMessageStore(pool, config.accountId),
+      this
+    );
+  }
 
   canSend(): boolean {
     return this.socket?.status === "open";
@@ -56,7 +65,7 @@ export class ConnectionManager implements MessageSender {
     const state = await getConnectionState(this.pool, this.config.accountId, this.envelope);
     this.desiredConnected = state.desiredState === "connected";
     if (this.desiredConnected) {
-      this.logger.info("Restoring persisted WhatsApp connection intent");
+      this.logger.info("🔄 Restoring saved WhatsApp connection.");
       await this.ensureSocket();
     } else {
       await setConnectionStatus(this.pool, this.config.accountId, "disconnected");
@@ -161,7 +170,7 @@ export class ConnectionManager implements MessageSender {
         try {
           await this.socket.connect();
         } catch (error) {
-          this.logger.warn({ err: error }, "WhatsApp reconnect attempt failed");
+          await this.handleConnectFailure(this.generation, error);
         }
       }
       return;
@@ -204,25 +213,68 @@ export class ConnectionManager implements MessageSender {
 
     socket.ev.on("creds.update", () => {
       void this.authState.saveCreds().catch((error) => {
-        this.logger.error({ err: error }, "Failed to persist WhatsApp credentials");
+        this.logger.error({ err: error }, "❌ Could not save WhatsApp connection credentials.");
       });
     });
 
     socket.ev.on("connection.update", (update) => {
       if (generation !== this.generation) return;
       void this.handleConnectionUpdate(generation, update).catch((error) => {
-        this.logger.error({ err: error }, "Failed to process WhatsApp connection update");
+        this.logger.error({ err: error }, "❌ Could not update WhatsApp connection status.");
       });
+    });
+
+    socket.ev.on("messages.upsert", ({ messages, type }) => {
+      if (generation !== this.generation || type !== "notify") return;
+      for (const message of messages) {
+        const remoteJid = message.key.remoteJid;
+        const id = message.key.id;
+        if (!remoteJid || !id) continue;
+        void this.supportBot.handle({
+          id,
+          remoteJid,
+          fromMe: message.key.fromMe ?? false,
+          text: extractSupportMessageText(message.message),
+        }).then((result) => {
+          if (result === "replied") {
+            this.logger.info("Msaidizi wa huduma amejibu ujumbe wa mteja.");
+          }
+        }).catch((error) => {
+          const code = this.statusCodeFromError(error);
+          this.logger.warn(
+            code ? { code } : {},
+            "Msaidizi wa huduma ameshindwa kutuma jibu."
+          );
+        });
+      }
     });
 
     try {
       await socket.connect();
     } catch (error) {
-      const code = this.statusCodeFromError(error);
-      this.logger.warn({ code }, "WhatsApp connection attempt failed");
-      await setConnectionStatus(this.pool, this.config.accountId, "reconnecting", {
-        errorCode: code ? String(code) : "CONNECT_FAILED",
-      });
+      await this.handleConnectFailure(generation, error);
+    }
+  }
+
+  private async handleConnectFailure(generation: number, error: unknown): Promise<void> {
+    if (generation !== this.generation) return;
+    const code = this.statusCodeFromError(error);
+    const decision = classifyDisconnect({
+      statusCode: code ?? undefined,
+      attempt: 1,
+      desiredConnected: this.desiredConnected,
+      hasLock: this.lock !== null,
+      baseDelayMs: this.config.reconnectBaseDelayMs,
+      maxDelayMs: this.config.reconnectMaxDelayMs,
+      maxAttempts: this.config.maxReconnectAttempts,
+    });
+    this.logDisconnectDecision(decision, code);
+    await this.applyDecision(decision, code, 1);
+    if (decision.action === "reconnect" || decision.action === "restart") {
+      this.scheduleSocketRestart(
+        decision.delayMs || this.config.reconnectBaseDelayMs,
+        generation
+      );
     }
   }
 
@@ -238,9 +290,44 @@ export class ConnectionManager implements MessageSender {
       maxAttempts: this.config.maxReconnectAttempts,
     });
 
-    void this.applyDecision(decision, context.statusCode ?? null);
+    void this.applyDecision(decision, context.statusCode ?? null, context.attempt)
+      .catch(() => this.logger.warn("Hali ya muunganisho haikuweza kusasishwa."));
+
+    if (
+      decision.action === "restart" &&
+      decision.delayMs > 0 &&
+      context.attempt >= this.config.maxReconnectAttempts
+    ) {
+      this.scheduleSocketRestart(decision.delayMs, generation);
+      return false;
+    }
 
     return decision.delayMs ?? false;
+  }
+
+  private scheduleSocketRestart(delayMs: number, generation: number): void {
+    if (this.reconnectTimer || !this.desiredConnected) return;
+    this.logger.warn(
+      { delayMs },
+      "WhatsApp itaunganisha upya baada ya kuanzisha socket upya."
+    );
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (generation !== this.generation || !this.desiredConnected) return;
+      void (async () => {
+        await this.teardownSocket();
+        if (this.desiredConnected) await this.ensureSocket();
+      })().catch(() => {
+        this.logger.warn("Socket ya WhatsApp haikuweza kuanzishwa upya.");
+        if (this.desiredConnected) {
+          this.scheduleSocketRestart(
+            this.config.reconnectMaxDelayMs,
+            this.generation
+          );
+        }
+      });
+    }, delayMs);
+    this.reconnectTimer.unref();
   }
 
   private async handleConnectionUpdate(
@@ -286,7 +373,7 @@ export class ConnectionManager implements MessageSender {
         phone
       );
       await this.authState.saveCreds();
-      this.logger.info({ hasJid: Boolean(jid) }, "WhatsApp connection established");
+      this.logger.info({ hasJid: Boolean(jid) }, "✅ WhatsApp is connected.");
       return;
     }
 
@@ -295,11 +382,8 @@ export class ConnectionManager implements MessageSender {
       await clearQr(this.pool, this.config.accountId);
       await setConnectionStatus(this.pool, this.config.accountId, "reconnecting", {
         errorCode: statusCode === null ? null : String(statusCode),
-        retryCount: 0,
         lastDisconnectedAt: true,
       });
-      this.logger.info({ code: statusCode }, "WhatsApp connection closed");
-
       const decision = classifyDisconnect({
         statusCode: statusCode ?? undefined,
         attempt: 1,
@@ -309,18 +393,59 @@ export class ConnectionManager implements MessageSender {
         maxDelayMs: this.config.reconnectMaxDelayMs,
         maxAttempts: this.config.maxReconnectAttempts,
       });
-      await this.applyDecision(decision, statusCode);
+      this.logDisconnectDecision(decision, statusCode);
+      await this.applyDecision(decision, statusCode, 1);
+    }
+  }
+
+  private logDisconnectDecision(
+    decision: DisconnectAction,
+    statusCode: number | null
+  ): void {
+    const context = { code: statusCode, action: decision.action };
+    if (decision.status === "logged_out") {
+      this.logger.warn(
+        context,
+        "🔐 WhatsApp session ended. Scan a new QR code from the admin dashboard."
+      );
+    } else if (decision.status === "error") {
+      this.logger.error(
+        context,
+        "🚫 WhatsApp login was rejected. Check account authorization and scan a fresh QR if needed."
+      );
+    } else if (decision.action === "replace") {
+      this.logger.warn(
+        context,
+        "⚠️ WhatsApp session was replaced on another device; reconnect from the admin dashboard."
+      );
+    } else if (decision.action === "wait") {
+      this.logger.warn(
+        context,
+        "🔒 Another service instance holds the WhatsApp connection; waiting for its lock."
+      );
+    } else if (decision.status === "disconnected") {
+      this.logger.info(context, "🔌 WhatsApp was disconnected; connection intent is stopped.");
+    } else {
+      this.logger.warn(context, "🔄 WhatsApp disconnected; retrying automatically.");
     }
   }
 
   private async applyDecision(
     decision: DisconnectAction,
-    statusCode: number | null
+    statusCode: number | null,
+    retryCount?: number
   ): Promise<void> {
     await setConnectionStatus(this.pool, this.config.accountId, decision.status, {
       errorCode: statusCode === null ? null : String(statusCode),
+      retryCount,
       lastDisconnectedAt: true,
     });
+
+    if (decision.action === "wait") {
+      await this.teardownSocket();
+      this.ensureLockPolling();
+      return;
+    }
 
     if (decision.action === "stop" || decision.action === "replace") {
       this.desiredConnected = false;
@@ -332,9 +457,14 @@ export class ConnectionManager implements MessageSender {
 
   private async teardownSocket(): Promise<void> {
     this.generation += 1;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     const socket = this.socket;
     this.socket = null;
     this.stopHeartbeat();
+    this.stopLockPolling();
 
     if (socket) {
       try {
@@ -356,10 +486,22 @@ export class ConnectionManager implements MessageSender {
       const lock = this.lock;
       if (!lock) return;
       void lock.heartbeat().then((alive) => {
-        if (!alive) {
+        if (!alive && this.lock === lock) {
           this.logger.warn("WhatsApp connection lock was lost");
-          void this.teardownSocket();
+          void this.teardownSocket().then(async () => {
+            if (!this.desiredConnected) return;
+            await setConnectionStatus(
+              this.pool,
+              this.config.accountId,
+              "waiting_for_lock"
+            );
+            this.ensureLockPolling();
+          }).catch(() => {
+            this.logger.error("WhatsApp haikuweza kusubiri lock ya muunganisho.");
+          });
         }
+      }).catch(() => {
+        this.logger.error("WhatsApp haikuweza kukagua lock ya muunganisho.");
       });
     }, this.config.lockHeartbeatMs);
     this.heartbeatTimer.unref();

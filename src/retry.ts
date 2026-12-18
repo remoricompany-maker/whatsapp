@@ -12,6 +12,7 @@ export class SendFailure extends Error {
 export type DisconnectAction =
   | { action: "restart"; status: "reconnecting"; delayMs: number }
   | { action: "reconnect"; status: "reconnecting"; delayMs: number }
+  | { action: "wait"; status: "waiting_for_lock"; delayMs: null }
   | { action: "stop"; status: "logged_out" | "error" | "disconnected"; delayMs: null }
   | { action: "replace"; status: "disconnected"; delayMs: null };
 
@@ -34,11 +35,8 @@ export function classifyDisconnect(input: {
   maxDelayMs: number;
   maxAttempts?: number;
 }): DisconnectAction {
-  if (!input.desiredConnected || !input.hasLock) {
+  if (!input.desiredConnected) {
     return { action: "stop", status: "disconnected", delayMs: null };
-  }
-  if (input.maxAttempts && input.attempt >= input.maxAttempts) {
-    return { action: "stop", status: "error", delayMs: null };
   }
 
   switch (input.statusCode) {
@@ -49,15 +47,25 @@ export function classifyDisconnect(input: {
     case 403:
     case 411:
       return { action: "stop", status: "error", delayMs: null };
-    case 515:
-      return { action: "restart", status: "reconnecting", delayMs: 0 };
-    default:
-      return {
-        action: "reconnect",
-        status: "reconnecting",
-        delayMs: exponentialBackoff(input.attempt, input.baseDelayMs, input.maxDelayMs),
-      };
   }
+  if (!input.hasLock) {
+    return { action: "wait", status: "waiting_for_lock", delayMs: null };
+  }
+  if (input.statusCode === 515) {
+    return { action: "restart", status: "reconnecting", delayMs: 0 };
+  }
+  if (input.maxAttempts && input.attempt >= input.maxAttempts) {
+    return {
+      action: "restart",
+      status: "reconnecting",
+      delayMs: input.maxDelayMs,
+    };
+  }
+  return {
+    action: "reconnect",
+    status: "reconnecting",
+    delayMs: exponentialBackoff(input.attempt, input.baseDelayMs, input.maxDelayMs),
+  };
 }
 
 export function isRetryableSendError(error: unknown): boolean {

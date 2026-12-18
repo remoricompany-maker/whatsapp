@@ -4,7 +4,10 @@ import { loadConfig } from "./config.js";
 import { createDatabasePool } from "./database.js";
 import { createLogger } from "./logger.js";
 
-const migrationVersions = ["001_whatsapp_state.sql"];
+const migrationVersions = [
+  "001_whatsapp_state.sql",
+  "002_support_bot_inbox.sql",
+];
 
 export async function runMigrations(pool: Awaited<ReturnType<typeof createDatabasePool>>, log = console.log): Promise<void> {
   await pool.query(`

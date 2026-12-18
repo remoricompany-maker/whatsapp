@@ -51,9 +51,15 @@ node -e "console.log(require('node:crypto').randomBytes(48).toString('base64url'
 
 On first start, the service has no credentials and exposes a QR code. Scan it once from the WhatsApp application. Credentials and signal keys are encrypted in PostgreSQL, so ordinary restarts and redeployments restore the session. A WhatsApp logout or revoked session requires an explicit new scan.
 
+Transient network failures retry automatically with capped backoff. If the socket exhausts its retry window, the service recreates it and continues while the saved connection intent is active. When another replica holds the database lock, it waits and polls for the lock. A logged-out/revoked session or a session replaced on another device cannot be repaired by retrying; follow the admin dashboard guidance and link the account again.
+
 ## Member notification templates
 
 Phone verification during sign-up and password recovery use separate Swahili WhatsApp templates. Both include a one-time code that expires after 10 minutes and warn members not to share it. Passwords are never sent in WhatsApp messages.
+
+## Customer support assistant
+
+The connected business number replies to direct customer messages with a curated Swahili/English FAQ menu. It does not use an external AI provider, read group chats, or store message text. Inbound message IDs are retained briefly to prevent duplicate replies. Group-specific rules and account decisions are referred to the member's group administrator.
 
 ## Security
 

@@ -10,6 +10,7 @@ import { createApp } from "./routes.js";
 const serviceToken = "test-service-token-with-at-least-32-bytes";
 const logger = { error() {}, warn() {}, info() {} } as unknown as ServiceLogger;
 const envelope = new EncryptedEnvelope(randomBytes(32));
+let lastEnqueued: unknown;
 
 const manager = {
   canSend: () => false,
@@ -24,7 +25,10 @@ const manager = {
 };
 
 const queue = {
-  enqueue: async () => ({ id: "job-1", status: "pending", duplicate: false }),
+  enqueue: async (input: unknown) => {
+    lastEnqueued = input;
+    return { id: "job-1", status: "pending", duplicate: false };
+  },
   history: async () => [],
 };
 
@@ -71,4 +75,25 @@ test("internal endpoints require the service token", async () => {
   assert.equal(authorized.status, 200);
   const body = (await authorized.json()) as { data: { status: string } };
   assert.equal(body.data.status, "disconnected");
+});
+
+test("preserves OTP purpose when queuing a member verification message", async () => {
+  const response = await fetch(`${baseUrl}/internal/v1/messages`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      "x-service-token": serviceToken,
+    },
+    body: JSON.stringify({
+      phone: "255712345678",
+      kind: "otp",
+      idempotencyKey: "test-otp-purpose-01",
+      fields: { code: "123456", purpose: "reset_password" },
+    }),
+  });
+  assert.equal(response.status, 202);
+  assert.deepEqual(
+    (lastEnqueued as { fields: { code: string; purpose: string } }).fields,
+    { code: "123456", purpose: "reset_password" }
+  );
 });

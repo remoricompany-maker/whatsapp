@@ -32,18 +32,19 @@ test("classifies WhatsApp disconnect codes", () => {
   assert.equal(classifyDisconnect({ ...base, statusCode: 408 }).action, "reconnect");
 });
 
-test("stops reconnecting when connection is not desired or lock is gone", () => {
+test("stops when disconnected and waits when the connection lock is lost", () => {
   assert.equal(
     classifyDisconnect({ ...base, statusCode: 408, desiredConnected: false }).action,
     "stop"
   );
-  assert.equal(
-    classifyDisconnect({ ...base, statusCode: 408, hasLock: false }).action,
-    "stop"
-  );
+  assert.deepEqual(classifyDisconnect({ ...base, statusCode: 408, hasLock: false }), {
+    action: "wait",
+    status: "waiting_for_lock",
+    delayMs: null,
+  });
 });
 
-test("stops reconnecting after the configured retry limit", () => {
+test("restarts the socket after the retry limit without clearing connection intent", () => {
   assert.deepEqual(
     classifyDisconnect({
       ...base,
@@ -51,7 +52,30 @@ test("stops reconnecting after the configured retry limit", () => {
       attempt: 12,
       maxAttempts: 12,
     }),
-    { action: "stop", status: "error", delayMs: null }
+    { action: "restart", status: "reconnecting", delayMs: 10_000 }
+  );
+});
+
+test("does not retry a logged-out session even after the retry limit", () => {
+  assert.deepEqual(
+    classifyDisconnect({
+      ...base,
+      statusCode: 401,
+      attempt: 12,
+      maxAttempts: 12,
+    }),
+    { action: "stop", status: "logged_out", delayMs: null }
+  );
+});
+
+test("permanent session failures are handled even while waiting for the lock", () => {
+  assert.deepEqual(
+    classifyDisconnect({
+      ...base,
+      statusCode: 401,
+      hasLock: false,
+    }),
+    { action: "stop", status: "logged_out", delayMs: null }
   );
 });
 
