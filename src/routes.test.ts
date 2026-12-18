@@ -4,6 +4,7 @@ import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { EncryptedEnvelope } from "./crypto.js";
+import { ServiceError } from "./errors.js";
 import type { ServiceLogger } from "./logger.js";
 import { createApp } from "./routes.js";
 
@@ -16,7 +17,7 @@ const manager = {
   canSend: () => false,
   getStatus: async () => ({ status: "disconnected", connectedPhone: null }),
   getQr: async () => {
-    throw new Error("no qr");
+    throw new ServiceError(410, "QR_EXPIRED", "Msimbo wa QR umemalizika. Bonga upya.");
   },
   start: async () => ({ status: "connecting" }),
   stop: async () => ({ status: "disconnected" }),
@@ -85,6 +86,19 @@ test("internal endpoints accept Railway forwarded client IP headers", async () =
     },
   });
   assert.equal(response.status, 200);
+});
+
+test("expired QR requests return 410 without logging an internal service failure", async () => {
+  const response = await fetch(`${baseUrl}/internal/v1/connection/qr`, {
+    headers: { "x-service-token": serviceToken },
+  });
+  assert.equal(response.status, 410);
+  assert.deepEqual(await response.json(), {
+    error: {
+      code: "QR_EXPIRED",
+      message: "Msimbo wa QR umemalizika. Bonga upya.",
+    },
+  });
 });
 
 test("preserves OTP purpose when queuing a member verification message", async () => {

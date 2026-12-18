@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { initAuthCreds } from "@whiskeysockets/baileys";
+import {
+  initAuthCreds,
+  type AuthenticationCreds,
+} from "@whiskeysockets/baileys";
 import {
   createAuthState,
   deserializeKeyValue,
@@ -77,4 +80,20 @@ test("signal values round-trip through BufferJSON", () => {
   const value = { bytes: new Uint8Array([4, 5, 6]) };
   const restored = deserializeKeyValue<typeof value>(serializeKeyValue(value));
   assert.deepEqual(restored.bytes, Buffer.from(value.bytes));
+});
+
+test("restores legacy credential Buffers and preserves private key bytes", () => {
+  const creds = initAuthCreds();
+  const legacyJson = JSON.stringify(creds);
+  const restoredLegacy = deserializeKeyValue<AuthenticationCreds>(legacyJson);
+  const restoredCurrent = deserializeKeyValue<AuthenticationCreds>(
+    serializeKeyValue(creds)
+  );
+
+  for (const restored of [restoredLegacy, restoredCurrent]) {
+    assert.equal(Buffer.isBuffer(restored.noiseKey.private), true);
+    assert.equal(restored.noiseKey.private.length, 32);
+    assert.deepEqual(restored.noiseKey.private, creds.noiseKey.private);
+    assert.equal(restored.signedIdentityKey.private.length, 32);
+  }
 });

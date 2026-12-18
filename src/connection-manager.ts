@@ -23,6 +23,7 @@ import {
 } from "./connection-state.js";
 import type { ServiceConfig } from "./config.js";
 import type { EncryptedEnvelope } from "./crypto.js";
+import { ServiceError } from "./errors.js";
 import { SqlInboundMessageStore } from "./inbound-message-store.js";
 import type { ServiceLogger } from "./logger.js";
 import type { MessageSender } from "./message-queue.js";
@@ -113,7 +114,7 @@ export class ConnectionManager implements MessageSender {
   async getQr(): Promise<{ dataUrl: string; expiresAt: string }> {
     const qr = await getQr(this.pool, this.config.accountId, this.envelope);
     if (!qr) {
-      throw new SendFailure("QR_EXPIRED", "Msimbo wa QR umemalizika. Bonga upya.", false);
+      throw new ServiceError(410, "QR_EXPIRED", "Msimbo wa QR umemalizika. Bonga upya.");
     }
     return qr;
   }

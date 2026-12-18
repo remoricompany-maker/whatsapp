@@ -75,5 +75,20 @@ export function serializeKeyValue(value: unknown): string {
 }
 
 export function deserializeKeyValue<T>(value: string): T {
-  return JSON.parse(value, BufferJSON.reviver) as T;
+  return JSON.parse(value, (key, entry: unknown) => {
+    if (
+      entry !== null &&
+      typeof entry === "object" &&
+      "type" in entry &&
+      entry.type === "Buffer" &&
+      "data" in entry &&
+      Array.isArray(entry.data) &&
+      entry.data.every(
+        (byte) => typeof byte === "number" && Number.isInteger(byte) && byte >= 0 && byte <= 255
+      )
+    ) {
+      return Buffer.from(entry.data);
+    }
+    return BufferJSON.reviver(key, entry);
+  }) as T;
 }

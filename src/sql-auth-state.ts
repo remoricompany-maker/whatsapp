@@ -27,11 +27,15 @@ export class SqlAuthStatePersister implements AuthStatePersister {
       [this.accountId]
     );
     const row = result.rows[0];
-    return row ? this.envelope.decryptJson<AuthenticationCreds>(row.payload_encrypted) : null;
+    return row
+      ? deserializeKeyValue<AuthenticationCreds>(
+          this.envelope.decrypt(row.payload_encrypted)
+        )
+      : null;
   }
 
   async saveCreds(creds: AuthenticationCreds): Promise<void> {
-    const payload = this.envelope.encryptJson(creds);
+    const payload = this.envelope.encrypt(serializeKeyValue(creds));
     await this.pool.query(
       `INSERT INTO wa_auth_states (account_id, payload_encrypted, version)
        VALUES ($1, $2, 1)
