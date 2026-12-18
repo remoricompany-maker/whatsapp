@@ -12,7 +12,7 @@ Deploy this service on an always-running Railway plan. Railway serverless-style 
 2. In Railway, create a PostgreSQL database and a separate service.
 3. Use the repository root as the service root (leave Railway's root directory unset/default).
 4. Use [railway.json](./railway.json). Railway will run migrations before starting the service.
-5. Set the variables from `.env.example`.
+5. Set the variables from `.env.example`, including `VICOBA_BACKEND_URL` to the VICOBA backend's HTTPS origin.
 6. Attach PostgreSQL and set `DATABASE_URL` to the private Railway PostgreSQL URL.
 7. Set `DATABASE_SSL=true` only if your database requires TLS.
 8. Set `PORT=4001` or use Railway's assigned `PORT`; the service reads `PORT`.
@@ -27,6 +27,8 @@ WHATSAPP_SERVICE_URL=https://<your-whatsapp-service>.up.railway.app
 
 Never expose the internal API as an unauthenticated public service. The public domain is protected by `WHATSAPP_SERVICE_TOKEN`; keep this token identical in the backend's Render environment and the WhatsApp service's Railway environment.
 
+For private member self-service, set `VICOBA_BACKEND_URL` in the WhatsApp Railway service to the backend's HTTPS origin (for example `https://<your-backend>.onrender.com`). The WhatsApp service uses the same `WHATSAPP_SERVICE_TOKEN` to call PIN-protected internal backend routes. Do not put this token in the mobile app or expose it as an `EXPO_PUBLIC_` variable.
+
 ## Required variables
 
 | Variable | Purpose |
@@ -35,6 +37,7 @@ Never expose the internal API as an unauthenticated public service. The public d
 | `DATABASE_SSL` | Set `true` for TLS PostgreSQL |
 | `WHATSAPP_ENCRYPTION_KEY` | 32-byte base64 AES-256 key for credentials and queue payloads |
 | `WHATSAPP_SERVICE_TOKEN` | Shared strong secret with the VICOBA backend |
+| `VICOBA_BACKEND_URL` | Optional backend origin; enables member identification and PIN-protected read-only self-service |
 | `WA_ACCOUNT_ID` | Stable account identifier; default `vicoba-primary` |
 | `WA_INSTANCE_ID` | Unique identifier for this running replica |
 
@@ -59,7 +62,7 @@ Phone verification during sign-up and password recovery use separate Swahili Wha
 
 ## Customer support assistant
 
-The connected business number replies to direct customer messages with a curated Swahili/English FAQ menu. It does not use an external AI provider, read group chats, or store message text. Inbound message IDs are retained briefly to prevent duplicate replies. Group-specific rules and account decisions are referred to the member's group administrator.
+The connected business number replies to direct customer messages with native Swahili/English menus and a curated FAQ. Members can set a separate account-wide WhatsApp PIN in app settings; after successful verification the backend issues an encrypted, 15-minute read-only grant scoped to that member and their active groups. The service never requests a password or OTP in chat, and registration remains in the app. Conversation state is encrypted at rest; raw sender numbers and message content are not stored. Inbound message IDs are retained briefly to prevent duplicate replies. Group-specific rules and account decisions are referred to the member's group administrator.
 
 ## Security
 

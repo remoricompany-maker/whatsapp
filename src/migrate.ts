@@ -7,6 +7,7 @@ import { createLogger } from "./logger.js";
 const migrationVersions = [
   "001_whatsapp_state.sql",
   "002_support_bot_inbox.sql",
+  "003_support_conversations.sql",
 ];
 
 export async function runMigrations(pool: Awaited<ReturnType<typeof createDatabasePool>>, log = console.log): Promise<void> {

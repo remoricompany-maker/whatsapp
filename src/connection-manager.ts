@@ -26,8 +26,19 @@ import type { EncryptedEnvelope } from "./crypto.js";
 import { SqlInboundMessageStore } from "./inbound-message-store.js";
 import type { ServiceLogger } from "./logger.js";
 import type { MessageSender } from "./message-queue.js";
-import { classifyDisconnect, SendFailure, type DisconnectAction } from "./retry.js";
-import { CustomerSupportBot, extractSupportMessageText } from "./support-bot.js";
+import {
+  classifyDisconnect,
+  getDisconnectDiagnostics,
+  SendFailure,
+  type DisconnectAction,
+} from "./retry.js";
+import {
+  CustomerSupportBot,
+  extractSupportMessageText,
+  type SupportInteractiveMessage,
+} from "./support-bot.js";
+import { SqlSupportConversationStore } from "./conversation-store.js";
+import { WhatsAppSelfServiceClient } from "./self-service-client.js";
 
 type SocketFactory = typeof makeWASocket;
 
@@ -52,7 +63,24 @@ export class ConnectionManager implements MessageSender {
   ) {
     this.supportBot = new CustomerSupportBot(
       new SqlInboundMessageStore(pool, config.accountId),
-      this
+      this,
+      {
+        conversations: new SqlSupportConversationStore(
+          pool,
+          config.accountId,
+          config.encryptionKey,
+          envelope
+        ),
+        ...(config.backendBaseUrl
+          ? { selfService: new WhatsAppSelfServiceClient(config) }
+          : {}),
+        onServiceError: (code, status) => {
+          logger.error(
+            { code, status },
+            "WhatsApp self-service backend request failed."
+          );
+        },
+      }
     );
   }
 
@@ -164,6 +192,18 @@ export class ConnectionManager implements MessageSender {
     return { messageId: message?.key?.id ?? options?.messageId ?? null };
   }
 
+  async sendInteractive(
+    jid: string,
+    content: SupportInteractiveMessage
+  ): Promise<{ messageId?: string | null }> {
+    const socket = this.socket;
+    if (!socket || socket.status !== "open") {
+      throw new SendFailure("WA_NOT_CONNECTED", "WhatsApp bado haijaunganishwa.", true);
+    }
+    const message = await socket.sendMessage(jid, content);
+    return { messageId: message?.key?.id ?? null };
+  }
+
   private async ensureSocket(): Promise<void> {
     if (this.socket) {
       if (this.socket.status === "closed") {
@@ -240,9 +280,9 @@ export class ConnectionManager implements MessageSender {
             this.logger.info("Msaidizi wa huduma amejibu ujumbe wa mteja.");
           }
         }).catch((error) => {
-          const code = this.statusCodeFromError(error);
+          const diagnostics = getDisconnectDiagnostics(error);
           this.logger.warn(
-            code ? { code } : {},
+            diagnostics,
             "Msaidizi wa huduma ameshindwa kutuma jibu."
           );
         });
@@ -258,7 +298,9 @@ export class ConnectionManager implements MessageSender {
 
   private async handleConnectFailure(generation: number, error: unknown): Promise<void> {
     if (generation !== this.generation) return;
-    const code = this.statusCodeFromError(error);
+    const diagnostics = getDisconnectDiagnostics(error);
+    const code = diagnostics.statusCode;
+    this.logger.warn(diagnostics, "WhatsApp connection attempt failed.");
     const decision = classifyDisconnect({
       statusCode: code ?? undefined,
       attempt: 1,
@@ -378,7 +420,12 @@ export class ConnectionManager implements MessageSender {
     }
 
     if (update.connection === "close") {
-      const statusCode = this.statusCodeFromError(update.lastDisconnect?.error);
+      const diagnostics = getDisconnectDiagnostics(update.lastDisconnect?.error);
+      const statusCode = diagnostics.statusCode;
+      this.logger.warn(
+        diagnostics,
+        "WhatsApp connection closed while validating the session."
+      );
       await clearQr(this.pool, this.config.accountId);
       await setConnectionStatus(this.pool, this.config.accountId, "reconnecting", {
         errorCode: statusCode === null ? null : String(statusCode),
@@ -402,7 +449,7 @@ export class ConnectionManager implements MessageSender {
     decision: DisconnectAction,
     statusCode: number | null
   ): void {
-    const context = { code: statusCode, action: decision.action };
+    const context = { statusCode, action: decision.action };
     if (decision.status === "logged_out") {
       this.logger.warn(
         context,
@@ -531,14 +578,6 @@ export class ConnectionManager implements MessageSender {
     if (!this.lockPollTimer) return;
     clearInterval(this.lockPollTimer);
     this.lockPollTimer = null;
-  }
-
-  private statusCodeFromError(error: unknown): number | null {
-    if (!error || typeof error !== "object") return null;
-    const output = (error as { output?: { statusCode?: number } }).output;
-    if (typeof output?.statusCode === "number") return output.statusCode;
-    const code = (error as { code?: unknown }).code;
-    return typeof code === "number" ? code : null;
   }
 
   private phoneFromJid(jid: string): string | null {

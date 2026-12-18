@@ -8,6 +8,7 @@ import {
 import { normalizeTanzanianPhone, toWhatsAppJid } from "./phone.js";
 import { exponentialBackoff, isRetryableSendError, sendErrorCode, SendFailure } from "./retry.js";
 import { buildMessage, type MessageKind, type MessageTemplateFields } from "./templates.js";
+import type { SupportInteractiveMessage } from "./support-bot.js";
 
 export type MessageSender = {
   canSend(): boolean;
@@ -15,6 +16,10 @@ export type MessageSender = {
     jid: string,
     text: string,
     options?: { messageId?: string }
+  ): Promise<{ messageId?: string | null }>;
+  sendInteractive?(
+    jid: string,
+    message: SupportInteractiveMessage
   ): Promise<{ messageId?: string | null }>;
 };
 

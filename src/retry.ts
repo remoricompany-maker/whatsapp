@@ -9,6 +9,49 @@ export class SendFailure extends Error {
   }
 }
 
+export type DisconnectDiagnostics = {
+  statusCode: number | null;
+  transportCode: string | null;
+  errorName: string | null;
+};
+
+export function getDisconnectDiagnostics(error: unknown): DisconnectDiagnostics {
+  let current: unknown = error;
+  let statusCode: number | null = null;
+  let transportCode: string | null = null;
+  let errorName: string | null = null;
+
+  for (let depth = 0; depth < 4 && current && typeof current === "object"; depth += 1) {
+    const value = current as {
+      name?: unknown;
+      code?: unknown;
+      statusCode?: unknown;
+      output?: { statusCode?: unknown };
+      cause?: unknown;
+    };
+    if (!errorName && typeof value.name === "string") {
+      errorName = value.name.slice(0, 80);
+    }
+    const candidateStatus = value.output?.statusCode ?? value.statusCode;
+    if (statusCode === null && typeof candidateStatus === "number") {
+      statusCode = candidateStatus;
+    }
+    if (statusCode === null && typeof value.code === "number") {
+      statusCode = value.code;
+    }
+    if (
+      !transportCode &&
+      typeof value.code === "string" &&
+      /^[A-Z][A-Z0-9_]{0,79}$/.test(value.code)
+    ) {
+      transportCode = value.code;
+    }
+    current = value.cause;
+  }
+
+  return { statusCode, transportCode, errorName };
+}
+
 export type DisconnectAction =
   | { action: "restart"; status: "reconnecting"; delayMs: number }
   | { action: "reconnect"; status: "reconnecting"; delayMs: number }

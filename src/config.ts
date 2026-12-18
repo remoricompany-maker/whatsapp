@@ -28,6 +28,29 @@ export function loadConfig() {
   if (Buffer.byteLength(serviceToken, "utf8") < 32) {
     throw new Error("WHATSAPP_SERVICE_TOKEN must contain at least 32 bytes.");
   }
+  const backendBaseUrl = process.env.VICOBA_BACKEND_URL?.trim() || null;
+  if (backendBaseUrl) {
+    let parsedBackendUrl: URL;
+    try {
+      parsedBackendUrl = new URL(backendBaseUrl);
+    } catch {
+      throw new Error("VICOBA_BACKEND_URL must be a valid URL.");
+    }
+    const privateRailwayHost = parsedBackendUrl.hostname.endsWith(".railway.internal");
+    const localHost = ["localhost", "127.0.0.1", "::1"].includes(
+      parsedBackendUrl.hostname
+    );
+    if (
+      !["http:", "https:"].includes(parsedBackendUrl.protocol) ||
+      (parsedBackendUrl.protocol !== "https:" && !privateRailwayHost && !localHost) ||
+      parsedBackendUrl.username ||
+      parsedBackendUrl.password
+    ) {
+      throw new Error(
+        "VICOBA_BACKEND_URL must use HTTPS, a Railway private URL, or localhost and must not contain credentials."
+      );
+    }
+  }
 
   const port = integer("PORT", 4001);
   const lockTtlMs = integer("WA_LOCK_TTL_MS", 45_000, 10_000);
@@ -47,6 +70,7 @@ export function loadConfig() {
     databasePoolSize: integer("DATABASE_POOL_SIZE", 5),
     encryptionKey,
     serviceToken,
+    backendBaseUrl: backendBaseUrl?.replace(/\/+$/, "") ?? null,
     logLevel: process.env.LOG_LEVEL?.trim() || "info",
     qrTtlMs: integer("WA_QR_TTL_MS", 60_000, 15_000),
     lockTtlMs,

@@ -2,10 +2,16 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { MessageSender } from "./message-queue.js";
 import type { InboundMessageStore } from "./inbound-message-store.js";
+import type {
+  SupportConversationState,
+  SupportConversationStore,
+} from "./conversation-store.js";
+import type { WhatsAppSelfServiceApi } from "./self-service-client.js";
 import {
   buildSupportReply,
   CustomerSupportBot,
   isDirectCustomerJid,
+  type SupportInteractiveMessage,
 } from "./support-bot.js";
 
 function createBot(options: { failFirstSend?: boolean } = {}) {
@@ -84,4 +90,103 @@ test("allows a failed customer reply to be retried", async () => {
   assert.equal(states.get(message.id), "failed");
   assert.equal(await bot.handle(message), "replied");
   assert.equal(states.get(message.id), "sent");
+});
+
+test("requires a WhatsApp PIN before requesting and returning member data", async () => {
+  const inbound = new Map<string, "processing" | "sent" | "failed">();
+  const conversationsByJid = new Map<string, SupportConversationState>();
+  const conversations: SupportConversationStore = {
+    async get(jid) {
+      const state = conversationsByJid.get(jid);
+      return state ? structuredClone(state) : null;
+    },
+    async save(jid, state) {
+      conversationsByJid.set(jid, structuredClone(state));
+    },
+  };
+  const messages: Array<{ jid: string; text?: string; interactive?: SupportInteractiveMessage }> = [];
+  const memberDataCalls: Array<{ accessToken: string; action: string }> = [];
+  const service: WhatsAppSelfServiceApi = {
+    async identify() {
+      return {
+        registered: true,
+        accountStatus: "active",
+        hasAccessPin: true,
+      };
+    },
+    async verifyPin(_phone, pin) {
+      assert.equal(pin, "1234");
+      return {
+        accessToken: "short-lived-test-grant",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+        sessionSeconds: 60,
+      };
+    },
+    async memberData<T>(accessToken: string, action: string): Promise<T> {
+      memberDataCalls.push({ accessToken, action });
+      const profile: unknown = { fullName: "Asha Member", phoneLast4: "5678" };
+      return profile as T;
+    },
+  };
+  const store: InboundMessageStore = {
+    async claim(id) {
+      if (inbound.has(id)) return false;
+      inbound.set(id, "processing");
+      return true;
+    },
+    async markSent(id) {
+      inbound.set(id, "sent");
+    },
+    async markFailed(id) {
+      inbound.set(id, "failed");
+    },
+  };
+  const sender: MessageSender = {
+    canSend: () => true,
+    async sendText(jid, text) {
+      messages.push({ jid, text });
+      return {};
+    },
+    async sendInteractive(jid, interactive) {
+      messages.push({ jid, interactive });
+      return {};
+    },
+  };
+  let bot = new CustomerSupportBot(store, sender, { conversations, selfService: service });
+  const jid = "255712345678@s.whatsapp.net";
+  let id = 0;
+  const send = (text: string) =>
+    bot.handle({
+      id: `self-service-${++id}`,
+      remoteJid: jid,
+      fromMe: false,
+      text,
+    });
+
+  await send("hello");
+  assert.ok(messages[0].interactive && "replyButtons" in messages[0].interactive);
+  await send("LANGUAGE_EN");
+  assert.ok(messages[1].interactive && "list" in messages[1].interactive);
+  assert.equal(messages[1].interactive.list.title, "Member services");
+  assert.equal(JSON.stringify(messages[1]).includes("Asha Member"), false);
+  bot = new CustomerSupportBot(store, sender, { conversations, selfService: service });
+  await send("MENU");
+  assert.ok(messages[2].interactive && "list" in messages[2].interactive);
+  assert.equal(messages[2].interactive.list.sections[0].rows[0].title, "Verify WhatsApp PIN");
+  assert.equal(memberDataCalls.length, 0);
+  await send("DATA_PROFILE");
+  assert.equal(memberDataCalls.length, 0);
+  assert.match(messages[messages.length - 1].text ?? "", /Verify your PIN/i);
+
+  await send("START_PIN");
+  await send("1234");
+  assert.ok(messages.some((entry) => entry.text?.includes("PIN verified")));
+  assert.equal(messages.some((entry) => entry.text?.includes("short-lived-test-grant")), false);
+
+  await send("DATA_PROFILE");
+  assert.deepEqual(memberDataCalls, [{
+    accessToken: "short-lived-test-grant",
+    action: "profile",
+  }]);
+  assert.match(messages[messages.length - 1].text ?? "", /Asha Member/);
 });

@@ -3,10 +3,25 @@ import { test } from "node:test";
 import {
   classifyDisconnect,
   exponentialBackoff,
+  getDisconnectDiagnostics,
   isRetryableSendError,
   sendErrorCode,
   SendFailure,
 } from "./retry.js";
+
+test("extracts safe nested WhatsApp connection diagnostics without error messages", () => {
+  const error = Object.assign(new Error("sensitive protocol detail"), {
+    code: "ECONNRESET",
+    cause: Object.assign(new Error("nested"), {
+      output: { statusCode: 503 },
+    }),
+  });
+  assert.deepEqual(getDisconnectDiagnostics(error), {
+    statusCode: 503,
+    transportCode: "ECONNRESET",
+    errorName: "Error",
+  });
+});
 
 const base = {
   attempt: 1,
