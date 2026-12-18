@@ -19,13 +19,13 @@ Deploy this service on an always-running Railway plan. Railway serverless-style 
 9. Deploy and verify `https://<whatsapp-public-domain>/health`.
 10. Configure the VICOBA backend with `WHATSAPP_SERVICE_URL` and the exact `WHATSAPP_SERVICE_TOKEN`.
 
-Keep the WhatsApp service private when possible. The backend can reach it over Railway private networking:
+Use Railway private networking only when the backend is also deployed in the same Railway project. The existing VICOBA backend is hosted separately on Render, so configure its `WHATSAPP_SERVICE_URL` with the WhatsApp service's public HTTPS Railway domain:
 
 ```text
-WHATSAPP_SERVICE_URL=http://whatsapp-service.railway.internal:4001
+WHATSAPP_SERVICE_URL=https://<your-whatsapp-service>.up.railway.app
 ```
 
-Railway private DNS and service names must match the actual project configuration. If the service exposes a public domain only, use that HTTPS domain, but never expose the internal API as an unauthenticated public service.
+Never expose the internal API as an unauthenticated public service. The public domain is protected by `WHATSAPP_SERVICE_TOKEN`; keep this token identical in the backend's Render environment and the WhatsApp service's Railway environment.
 
 ## Required variables
 
