@@ -184,6 +184,7 @@ export class CustomerSupportBot {
       conversations?: SupportConversationStore;
       selfService?: WhatsAppSelfServiceApi;
       onServiceError?: (code: string, status: number) => void;
+      onInteractiveError?: (error: unknown) => void;
     } = {}
   ) {}
 
@@ -408,7 +409,7 @@ export class CustomerSupportBot {
               { id: "FAQ_LOANS", title: sw ? "Mikopo" : "Loans" },
               { id: "FAQ_ACCOUNT", title: sw ? "Akaunti na nenosiri" : "Account and password" },
               { id: "FAQ_GROUP", title: sw ? "Msaada wa kikundi" : "Group support" },
-              { id: "REGISTER_APP", title: sw ? "Jisajili kwenye programu" : "Register in the app" },
+              { id: "REGISTER_APP", title: sw ? "Jisajili kwenye app" : "Register in app" },
               { id: "LANGUAGE", title: sw ? "Badilisha lugha" : "Change language" },
             ],
           }],
@@ -429,7 +430,7 @@ export class CustomerSupportBot {
       ? "👋 Karibu kwenye huduma ya mwanachama."
       : "👋 Welcome to member services.";
     const rows = [
-      { id: "START_PIN", title: sw ? "Thibitisha PIN ya WhatsApp" : "Verify WhatsApp PIN" },
+      { id: "START_PIN", title: sw ? "Thibitisha PIN" : "Verify WhatsApp PIN" },
       { id: "DATA_PROFILE", title: sw ? "Taarifa za akaunti" : "Account profile" },
       { id: "DATA_GROUPS", title: sw ? "Vikundi vyangu" : "My groups" },
       { id: "DATA_SHARES", title: sw ? "Hisa zangu" : "My shares" },
@@ -441,7 +442,7 @@ export class CustomerSupportBot {
     if (state.hasAccessPin === false) {
       rows.unshift({
         id: "SET_ACCESS_PIN",
-        title: sw ? "Weka PIN ya WhatsApp kwenye app" : "Set WhatsApp PIN in app",
+        title: sw ? "Weka PIN kwenye app" : "Set WhatsApp PIN",
       });
     }
     await this.sendInteractive(
@@ -856,8 +857,12 @@ export class CustomerSupportBot {
     fallbackText: string
   ): Promise<void> {
     if (this.sender.sendInteractive) {
-      await this.sender.sendInteractive(remoteJid, message);
-      return;
+      try {
+        await this.sender.sendInteractive(remoteJid, message);
+        return;
+      } catch (error) {
+        this.options.onInteractiveError?.(error);
+      }
     }
     await this.sender.sendText(remoteJid, fallbackText);
   }

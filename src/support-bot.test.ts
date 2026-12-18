@@ -10,6 +10,7 @@ import type { WhatsAppSelfServiceApi } from "./self-service-client.js";
 import {
   buildSupportReply,
   CustomerSupportBot,
+  extractSupportMessageText,
   isDirectCustomerJid,
   type SupportInteractiveMessage,
 } from "./support-bot.js";
@@ -54,6 +55,22 @@ test("provides safe, curated FAQ replies in Swahili and English", () => {
   assert.match(buildSupportReply("3", "en"), /cannot approve loans/);
 });
 
+test("extracts language choices from WhatsApp native-flow replies", () => {
+  for (const id of ["LANGUAGE_SW", "LANGUAGE_EN"]) {
+    assert.equal(
+      extractSupportMessageText({
+        interactiveResponseMessage: {
+          nativeFlowResponseMessage: {
+            name: "quick_reply",
+            paramsJson: JSON.stringify({ display_text: id, id }),
+          },
+        },
+      }),
+      id
+    );
+  }
+});
+
 test("only handles direct customer chats and replies to an inbound message once", async () => {
   const { bot, sent } = createBot();
   assert.equal(isDirectCustomerJid("255712345678@s.whatsapp.net"), true);
@@ -90,6 +107,61 @@ test("allows a failed customer reply to be retried", async () => {
   assert.equal(states.get(message.id), "failed");
   assert.equal(await bot.handle(message), "replied");
   assert.equal(states.get(message.id), "sent");
+});
+
+test("sends a text menu when WhatsApp rejects the interactive menu", async () => {
+  const states = new Map<string, SupportConversationState>();
+  const conversations: SupportConversationStore = {
+    async get(jid) {
+      const state = states.get(jid);
+      return state ? structuredClone(state) : null;
+    },
+    async save(jid, state) {
+      states.set(jid, structuredClone(state));
+    },
+  };
+  const sentTexts: string[] = [];
+  const interactiveErrors: unknown[] = [];
+  const store: InboundMessageStore = {
+    async claim() { return true; },
+    async markSent() {},
+    async markFailed() {},
+  };
+  const sender: MessageSender = {
+    canSend: () => true,
+    async sendText(_jid, text) {
+      sentTexts.push(text);
+      return {};
+    },
+    async sendInteractive() {
+      throw new Error("interactive message rejected");
+    },
+  };
+  const jid = "255712345678@s.whatsapp.net";
+  states.set(jid, {
+    language: null,
+    screen: "language",
+    registered: false,
+    accountStatus: null,
+    hasAccessPin: null,
+    accessToken: null,
+    tokenExpiresAt: null,
+    selectedGroupId: null,
+    pendingAction: null,
+  });
+  const bot = new CustomerSupportBot(store, sender, {
+    conversations,
+    onInteractiveError: (error) => interactiveErrors.push(error),
+  });
+
+  assert.equal(await bot.handle({
+    id: "language-choice-fallback",
+    remoteJid: jid,
+    fromMe: false,
+    text: "LANGUAGE_EN",
+  }), "replied");
+  assert.equal(interactiveErrors.length, 1);
+  assert.match(sentTexts[0], /Choose: Contributions/);
 });
 
 test("requires a WhatsApp PIN before requesting and returning member data", async () => {
@@ -168,6 +240,9 @@ test("requires a WhatsApp PIN before requesting and returning member data", asyn
   await send("LANGUAGE_EN");
   assert.ok(messages[1].interactive && "list" in messages[1].interactive);
   assert.equal(messages[1].interactive.list.title, "Member services");
+  assert.ok(messages[1].interactive.list.sections[0].rows.every(
+    (row) => row.title.length <= 24
+  ));
   assert.equal(JSON.stringify(messages[1]).includes("Asha Member"), false);
   bot = new CustomerSupportBot(store, sender, { conversations, selfService: service });
   await send("MENU");
@@ -189,4 +264,12 @@ test("requires a WhatsApp PIN before requesting and returning member data", asyn
     action: "profile",
   }]);
   assert.match(messages[messages.length - 1].text ?? "", /Asha Member/);
+
+  await send("LANGUAGE_SW");
+  const swahiliMenu = messages[messages.length - 1].interactive;
+  assert.ok(swahiliMenu && "list" in swahiliMenu);
+  assert.equal(swahiliMenu.list.title, "Huduma za mwanachama");
+  assert.ok(swahiliMenu.list.sections[0].rows.every(
+    (row) => row.title.length <= 24
+  ));
 });

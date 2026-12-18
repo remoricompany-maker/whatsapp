@@ -80,6 +80,12 @@ export class ConnectionManager implements MessageSender {
             "WhatsApp self-service backend request failed."
           );
         },
+        onInteractiveError: (error) => {
+          logger.warn(
+            getDisconnectDiagnostics(error),
+            "WhatsApp interactive support menu failed; sending text fallback."
+          );
+        },
       }
     );
   }
