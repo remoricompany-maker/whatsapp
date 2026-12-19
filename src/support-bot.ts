@@ -2093,11 +2093,12 @@ export class CustomerSupportBot {
     if (this.sender.sendInteractive) {
       try {
         await this.sender.sendInteractive(remoteJid, message);
-        return;
       } catch (error) {
         this.options.onInteractiveError?.(error);
       }
     }
+    // Always send the text form. Some WhatsApp clients accept the interactive
+    // payload but never render it; a resolved send is not proof of a visible menu.
     await this.sender.sendText(remoteJid, fallbackText);
   }
 

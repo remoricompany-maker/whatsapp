@@ -330,20 +330,25 @@ test("requires a WhatsApp PIN before requesting and returning member data", asyn
       fromMe: false,
       text,
     });
+  const lastList = () => [...messages].reverse().find((entry) =>
+    entry.interactive && "list" in entry.interactive
+  )?.interactive;
 
   await send("hello");
   assert.ok(messages[0].interactive && "replyButtons" in messages[0].interactive);
   await send("LANGUAGE_EN");
-  assert.ok(messages[1].interactive && "list" in messages[1].interactive);
-  assert.equal(messages[1].interactive.list.title, "Member services");
-  assert.ok(messages[1].interactive.list.sections[0].rows.every(
+  const memberMenu = lastList();
+  assert.ok(memberMenu && "list" in memberMenu);
+  assert.equal(memberMenu.list.title, "Member services");
+  assert.ok(memberMenu.list.sections[0].rows.every(
     (row) => row.title.length <= 24
   ));
-  assert.equal(JSON.stringify(messages[1]).includes("Asha Member"), false);
+  assert.equal(JSON.stringify(messages).includes("Asha Member"), false);
   bot = new CustomerSupportBot(store, sender, { conversations, selfService: service });
   await send("MENU");
-  assert.ok(messages[2].interactive && "list" in messages[2].interactive);
-  assert.equal(messages[2].interactive.list.sections[0].rows[0].title, "Verify WhatsApp PIN");
+  const refreshedMenu = lastList();
+  assert.ok(refreshedMenu && "list" in refreshedMenu);
+  assert.equal(refreshedMenu.list.sections[0].rows[0].title, "Verify WhatsApp PIN");
   assert.equal(memberDataCalls.length, 0);
   await send("DATA_PROFILE");
   assert.equal(memberDataCalls.length, 0);
@@ -362,7 +367,7 @@ test("requires a WhatsApp PIN before requesting and returning member data", asyn
   );
 
   await send("LANGUAGE_SW");
-  const swahiliMenu = messages[messages.length - 1].interactive;
+  const swahiliMenu = lastList();
   assert.ok(swahiliMenu && "list" in swahiliMenu);
   assert.equal(swahiliMenu.list.title, "Huduma za mwanachama");
   assert.ok(swahiliMenu.list.sections[0].rows.every(
@@ -391,7 +396,7 @@ test("requires a WhatsApp PIN before requesting and returning member data", asyn
   }
   assert.equal(finalGroupPage.list.sections[0].rows.length, 1);
   await send(groups[10].id);
-  const selectedGroupMenu = messages[messages.length - 1].interactive;
+  const selectedGroupMenu = lastList();
   assert.ok(selectedGroupMenu && "list" in selectedGroupMenu);
   if (!selectedGroupMenu || !("list" in selectedGroupMenu)) {
     throw new Error("Expected the selected group menu.");
