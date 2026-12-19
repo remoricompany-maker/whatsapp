@@ -41,6 +41,27 @@ export type SupportInteractiveMessage =
           rows: Array<{ id: string; title: string; description?: string }>;
         }>;
       };
+    }
+  | {
+      interactive: {
+        body: string;
+        footer?: string;
+        nativeFlow: {
+          buttons: Array<{
+            type: "single_select";
+            title: string;
+            sections: Array<{
+              title?: string;
+              rows: Array<{
+                id: string;
+                title: string;
+                description?: string;
+                header?: string;
+              }>;
+            }>;
+          }>;
+        };
+      };
     };
 
 const menu: Record<SupportLanguage, string> = {
@@ -152,26 +173,100 @@ export function buildSupportReply(
     : "Sorry, I didn’t understand. Reply 1–5 or type MENU. Use the official app for private account information.";
 }
 
+function unwrapMessageContent(
+  message: WAMessage["message"]
+): WAMessage["message"] {
+  let content = message;
+  for (let depth = 0; depth < 5 && content; depth += 1) {
+    const inner =
+      content.ephemeralMessage?.message ??
+      content.viewOnceMessage?.message ??
+      content.viewOnceMessageV2?.message ??
+      content.viewOnceMessageV2Extension?.message ??
+      content.documentWithCaptionMessage?.message ??
+      content.deviceSentMessage?.message;
+    if (!inner) break;
+    content = inner;
+  }
+  return content;
+}
+
+function firstNonEmptyString(...values: unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return null;
+}
+
+function interactiveParams(
+  message: WAMessage["message"]
+): Record<string, unknown> | null {
+  const content = unwrapMessageContent(message);
+  const raw = content?.interactiveResponseMessage?.nativeFlowResponseMessage?.paramsJson;
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : null;
+  } catch {
+    return null;
+  }
+}
+
 export function extractSupportMessageText(
   message: WAMessage["message"]
 ): string | null {
   const interactive = getInteractiveResponse(message);
-  if (interactive?.id) return interactive.id;
-  const content =
-    message?.ephemeralMessage?.message ??
-    message?.viewOnceMessage?.message ??
-    message?.viewOnceMessageV2?.message ??
-    message?.documentWithCaptionMessage?.message ??
-    message;
-  const text =
-    content?.conversation ??
-    content?.extendedTextMessage?.text ??
-    content?.imageMessage?.caption ??
-    content?.videoMessage?.caption ??
-    content?.documentMessage?.caption ??
-    content?.buttonsResponseMessage?.selectedButtonId ??
-    content?.listResponseMessage?.singleSelectReply?.selectedRowId;
-  return typeof text === "string" && text.trim() ? text.trim() : null;
+  const params = interactiveParams(message);
+  const paramsId = params
+    ? firstNonEmptyString(
+        params.id,
+        params.selectedId,
+        params.selectedRowId,
+        params.rowId
+      )
+    : null;
+
+  if (interactive) {
+    const interactiveId = "id" in interactive ? interactive.id : null;
+    const interactiveText = "text" in interactive ? interactive.text : null;
+    const interactiveTitle = "title" in interactive ? interactive.title : null;
+    // Some phones answer a single_select row with the row title in body.text and
+    // no usable params.id. The title is mapped back to the stable row id by the
+    // conversation engine.
+    if ("name" in interactive && interactive.name === "single_select") {
+      const selection = firstNonEmptyString(
+        interactiveText,
+        interactiveId,
+        paramsId
+      );
+      if (selection) return selection;
+    }
+    const generalSelection = firstNonEmptyString(
+      interactiveId,
+      paramsId,
+      interactiveText,
+      interactiveTitle
+    );
+    if (generalSelection) return generalSelection;
+  }
+
+  const content = unwrapMessageContent(message);
+  return firstNonEmptyString(
+    content?.conversation,
+    content?.extendedTextMessage?.text,
+    content?.imageMessage?.caption,
+    content?.videoMessage?.caption,
+    content?.documentMessage?.caption,
+    content?.buttonsResponseMessage?.selectedDisplayText,
+    content?.buttonsResponseMessage?.selectedButtonId,
+    content?.listResponseMessage?.singleSelectReply?.selectedRowId,
+    content?.listResponseMessage?.title,
+    content?.templateButtonReplyMessage?.selectedDisplayText,
+    content?.templateButtonReplyMessage?.selectedId,
+    content?.interactiveResponseMessage?.body?.text
+  );
 }
 
 export function isDirectCustomerJid(remoteJid: string): boolean {
@@ -684,6 +779,7 @@ export class CustomerSupportBot {
       title: row.title.slice(0, 24),
       ...(row.description ? { description: row.description.slice(0, 72) } : {}),
     }));
+    const sections = this.listSections(normalizedRows, sw);
     state.menuOptions = normalizedRows.map(({ id, title: rowTitle }) => ({
       id,
       title: rowTitle,
@@ -692,16 +788,46 @@ export class CustomerSupportBot {
     await this.sendInteractive(
       remoteJid,
       {
-        list: {
-          title: title.slice(0, 24),
-          body,
-          buttonText: sw ? "Chagua" : "Choose",
+        interactive: {
+          body: `*${title}*\n${body}`,
           footer,
-          sections: [{ rows: normalizedRows }],
+          nativeFlow: {
+            buttons: [{
+              type: "single_select",
+              title: sw ? "Fungua menyu" : "Open menu",
+              sections,
+            }],
+          },
         },
       },
-      `${body}\n${normalizedRows.map((row, index) => `${index + 1}. ${row.title}`).join("\n")}\n${footer}`
+      `${title}\n${body}\n${normalizedRows.map((row, index) => `${index + 1}. ${row.title}`).join("\n")}\n${footer}`
     );
+  }
+
+  private listSections(
+    rows: Array<{ id: string; title: string; description?: string }>,
+    sw: boolean
+  ): Array<{
+    title?: string;
+    rows: Array<{ id: string; title: string; description?: string }>;
+  }> {
+    if (!rows.length) return [];
+    if (rows.length <= 10) {
+      return [{ title: sw ? "Machaguo" : "Options", rows }];
+    }
+    const sections: Array<{
+      title?: string;
+      rows: Array<{ id: string; title: string; description?: string }>;
+    }> = [];
+    for (let index = 0; index < rows.length; index += 10) {
+      const start = index + 1;
+      const end = Math.min(index + 10, rows.length);
+      sections.push({
+        title: `${sw ? "Machaguo" : "Options"} ${start}–${end}`,
+        rows: rows.slice(index, index + 10),
+      });
+    }
+    return sections;
   }
 
   private async sendPage(
@@ -1734,23 +1860,26 @@ export class CustomerSupportBot {
     }));
     state.pageHasMore = hasNext;
     await this.options.conversations?.save(remoteJid, state);
+    const groupRows = visibleGroups.map((group) => ({
+      id: group.id,
+      title: group.name.slice(0, 24),
+      description: this.roleLabel(group.role, sw),
+    }));
     await this.sendInteractive(
       remoteJid,
       {
-        list: {
-          title,
-          body: sw
+        interactive: {
+          body: `*${title}*\n${sw
             ? `Taarifa zitaombwa kwa kikundi hiki pekee. Ukurasa ${page}. Tuma BACK kurudi.`
-            : `Data will be requested only for the selected group. Page ${page}. Send BACK to return.`,
-          buttonText: sw ? "Vikundi" : "Groups",
+            : `Data will be requested only for the selected group. Page ${page}. Send BACK to return.`}`,
           footer: sw ? "Tuma BACK kurudi kwenye menyu." : "Send BACK to return to the menu.",
-          sections: [{
-            rows: visibleGroups.map((group) => ({
-              id: group.id,
-              title: group.name.slice(0, 24),
-              description: this.roleLabel(group.role, sw),
-            })),
-          }],
+          nativeFlow: {
+            buttons: [{
+              type: "single_select",
+              title: sw ? "Chagua kikundi" : "Choose group",
+              sections: this.listSections(groupRows, sw),
+            }],
+          },
         },
       },
       `${title}:\n${visibleGroups.map((group, index) => `${index + 1}. ${group.name}`).join("\n")}`
@@ -2090,15 +2219,18 @@ export class CustomerSupportBot {
     message: SupportInteractiveMessage,
     fallbackText: string
   ): Promise<void> {
-    if (this.sender.sendInteractive) {
-      try {
-        await this.sender.sendInteractive(remoteJid, message);
-      } catch (error) {
-        this.options.onInteractiveError?.(error);
-      }
+    if (!this.sender.sendInteractive) {
+      await this.sender.sendText(remoteJid, fallbackText);
+      return;
     }
-    // Always send the text form. Some WhatsApp clients accept the interactive
-    // payload but never render it; a resolved send is not proof of a visible menu.
+    try {
+      await this.sender.sendInteractive(remoteJid, message);
+      return;
+    } catch (error) {
+      this.options.onInteractiveError?.(error);
+    }
+    // Only send text when the native component was genuinely rejected. A
+    // resolved send is left as the native message, not duplicated as a fake menu.
     await this.sender.sendText(remoteJid, fallbackText);
   }
 
@@ -2187,8 +2319,11 @@ export class CustomerSupportBot {
     if (/^\d+$/.test(normalized)) {
       return state.menuOptions[Number(normalized) - 1]?.id ?? null;
     }
-    return state.menuOptions.find(
-      (option) => option.title.trim().toLocaleLowerCase() === normalized
+    const numericTitle = normalized.replace(/^\d{1,2}[.)]\s*/, "");
+    return state.menuOptions.find((option) =>
+      option.id.trim().toLocaleLowerCase() === normalized ||
+      option.title.trim().toLocaleLowerCase() === normalized ||
+      option.title.trim().toLocaleLowerCase() === numericTitle
     )?.id ?? null;
   }
 

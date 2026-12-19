@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import {
+  generateWAMessageContent,
+  getBizNodeForMessage,
+  type WAMessage,
+} from "@whiskeysockets/baileys";
 import type { MessageSender } from "./message-queue.js";
 import type { InboundMessageStore } from "./inbound-message-store.js";
 import type {
@@ -21,6 +26,52 @@ import {
   isDirectCustomerJid,
   type SupportInteractiveMessage,
 } from "./support-bot.js";
+
+type SentEntry = { jid: string; text?: string; interactive?: SupportInteractiveMessage };
+
+function listInfo(interactive: SupportInteractiveMessage | undefined) {
+  if (interactive && "interactive" in interactive) {
+    const button = interactive.interactive.nativeFlow.buttons[0];
+    if (button?.type === "single_select") {
+      return {
+        body: interactive.interactive.body,
+        rows: button.sections.flatMap((section) => section.rows),
+        button,
+        message: interactive,
+      };
+    }
+  }
+  if (interactive && "list" in interactive) {
+    return {
+      body: interactive.list.body,
+      rows: interactive.list.sections.flatMap((section) => section.rows),
+      button: { title: interactive.list.buttonText },
+      message: interactive,
+    };
+  }
+  return null;
+}
+
+function lastList(entries: SentEntry[]) {
+  return listInfo([...entries].reverse().find((entry) => entry.interactive)?.interactive);
+}
+
+function findList(entries: SentEntry[], title: string) {
+  return listInfo(
+    [...entries].reverse().find((entry) => {
+      const info = listInfo(entry.interactive);
+      return info?.body.includes(title) ?? false;
+    })?.interactive
+  );
+}
+
+function nativeReply(
+  message: WAMessage["message"]
+): { id?: string; text?: string } {
+  const text = extractSupportMessageText(message);
+  assert.ok(text, "expected an interactive selection to be extracted");
+  return { text };
+}
 
 function createBot(options: { failFirstSend?: boolean } = {}) {
   const states = new Map<string, "processing" | "sent" | "failed">();
@@ -330,25 +381,20 @@ test("requires a WhatsApp PIN before requesting and returning member data", asyn
       fromMe: false,
       text,
     });
-  const lastList = () => [...messages].reverse().find((entry) =>
-    entry.interactive && "list" in entry.interactive
-  )?.interactive;
-
   await send("hello");
   assert.ok(messages[0].interactive && "replyButtons" in messages[0].interactive);
   await send("LANGUAGE_EN");
-  const memberMenu = lastList();
-  assert.ok(memberMenu && "list" in memberMenu);
-  assert.equal(memberMenu.list.title, "Member services");
-  assert.ok(memberMenu.list.sections[0].rows.every(
-    (row) => row.title.length <= 24
-  ));
+  const memberMenu = lastList(messages);
+  assert.ok(memberMenu);
+  assert.match(memberMenu.body, /Member services/);
+  assert.ok(memberMenu.rows.every((row) => row.title.length <= 24));
   assert.equal(JSON.stringify(messages).includes("Asha Member"), false);
+  assert.equal(messages.some((entry) => entry.text?.includes("Verify WhatsApp PIN")), false);
   bot = new CustomerSupportBot(store, sender, { conversations, selfService: service });
   await send("MENU");
-  const refreshedMenu = lastList();
-  assert.ok(refreshedMenu && "list" in refreshedMenu);
-  assert.equal(refreshedMenu.list.sections[0].rows[0].title, "Verify WhatsApp PIN");
+  const refreshedMenu = lastList(messages);
+  assert.ok(refreshedMenu);
+  assert.equal(refreshedMenu.rows[0].title, "Verify WhatsApp PIN");
   assert.equal(memberDataCalls.length, 0);
   await send("DATA_PROFILE");
   assert.equal(memberDataCalls.length, 0);
@@ -367,41 +413,24 @@ test("requires a WhatsApp PIN before requesting and returning member data", asyn
   );
 
   await send("LANGUAGE_SW");
-  const swahiliMenu = lastList();
-  assert.ok(swahiliMenu && "list" in swahiliMenu);
-  assert.equal(swahiliMenu.list.title, "Huduma za mwanachama");
-  assert.ok(swahiliMenu.list.sections[0].rows.every(
-    (row) => row.title.length <= 24
-  ));
+  const swahiliMenu = lastList(messages);
+  assert.ok(swahiliMenu);
+  assert.match(swahiliMenu.body, /Huduma za mwanachama/);
+  assert.ok(swahiliMenu.rows.every((row) => row.title.length <= 24));
 
   await send("GROUP_MENU");
   await send("SWITCH_GROUP");
-  const firstGroupPage = messages.slice().reverse().find((entry) =>
-    entry.interactive && "list" in entry.interactive &&
-    entry.interactive.list.title === "Chagua kikundi"
-  )?.interactive;
-  assert.ok(firstGroupPage && "list" in firstGroupPage);
-  if (!firstGroupPage || !("list" in firstGroupPage)) {
-    throw new Error("Expected the first group page list.");
-  }
-  assert.equal(firstGroupPage.list.sections[0].rows.length, 10);
+  const firstGroupPage = findList(messages, "Chagua kikundi");
+  assert.ok(firstGroupPage, "Expected the first group page list.");
+  assert.equal(firstGroupPage.rows.length, 10);
   await send("GROUPS_NEXT_PAGE");
-  const finalGroupPage = messages.slice().reverse().find((entry) =>
-    entry.interactive && "list" in entry.interactive &&
-    entry.interactive.list.title === "Chagua kikundi"
-  )?.interactive;
-  assert.ok(finalGroupPage && "list" in finalGroupPage);
-  if (!finalGroupPage || !("list" in finalGroupPage)) {
-    throw new Error("Expected the final group page list.");
-  }
-  assert.equal(finalGroupPage.list.sections[0].rows.length, 1);
+  const finalGroupPage = findList(messages, "Chagua kikundi");
+  assert.ok(finalGroupPage, "Expected the final group page list.");
+  assert.equal(finalGroupPage.rows.length, 1);
   await send(groups[10].id);
-  const selectedGroupMenu = lastList();
-  assert.ok(selectedGroupMenu && "list" in selectedGroupMenu);
-  if (!selectedGroupMenu || !("list" in selectedGroupMenu)) {
-    throw new Error("Expected the selected group menu.");
-  }
-  assert.equal(selectedGroupMenu.list.title, "Vikundi vyangu");
+  const selectedGroupMenu = lastList(messages);
+  assert.ok(selectedGroupMenu, "Expected the selected group menu.");
+  assert.match(selectedGroupMenu.body, /Vikundi vyangu/);
 
   await send("MENU");
   await send("SUPPORT_START");
@@ -652,11 +681,9 @@ test("handles no-group, one-group and multiple-group navigation with safe switch
   assert.equal(many.state()?.selectedGroupId, groupB.id);
   await many.send("SWITCH_GROUP");
   assert.equal(many.state()?.screen, "selecting_group");
-  const picker = many.lastInteractive();
-  assert.ok(picker && "list" in picker);
-  if (picker && "list" in picker) {
-    assert.equal(picker.list.sections[0].rows.length, 2);
-  }
+  const picker = listInfo(many.lastInteractive());
+  assert.ok(picker);
+  assert.equal(picker.rows.length, 2);
   await many.send("1");
   assert.equal(many.state()?.selectedGroupId, groupA.id);
   await many.send("SWITCH_GROUP");
@@ -805,9 +832,9 @@ test("unrecognised text returns the current menu instead of static FAQ text", as
   await harness.send("LANGUAGE_EN");
   await harness.send("random question");
   assert.match(harness.allText(), /recognise that choice/i);
-  const menu = harness.lastInteractive();
-  assert.ok(menu && "list" in menu);
-  assert.equal(menu.list.title, "Member services");
+  const menu = listInfo(harness.lastInteractive());
+  assert.ok(menu);
+  assert.match(menu.body, /Member services/);
   assert.equal(harness.state()?.screen, "member_menu");
 });
 
