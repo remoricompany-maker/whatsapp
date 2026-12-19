@@ -24,7 +24,6 @@ import {
 } from "./connection-state.js";
 import type { ServiceConfig } from "./config.js";
 import type { EncryptedEnvelope } from "./crypto.js";
-import { ServiceError } from "./errors.js";
 import { SqlInboundMessageStore } from "./inbound-message-store.js";
 import type { ServiceLogger } from "./logger.js";
 import type { MessageSender } from "./message-queue.js";
@@ -48,6 +47,10 @@ import {
 } from "./operational-events.js";
 
 type SocketFactory = typeof makeWASocket;
+
+export type WhatsAppQrResult =
+  | { status: "ready"; dataUrl: string; expiresAt: string }
+  | { status: "pending"; dataUrl: null; expiresAt: null };
 
 export class ConnectionManager implements MessageSender {
   private socket: WASocket | null = null;
@@ -125,12 +128,11 @@ export class ConnectionManager implements MessageSender {
     return getConnectionState(this.pool, this.config.accountId, this.envelope);
   }
 
-  async getQr(): Promise<{ dataUrl: string; expiresAt: string }> {
+  async getQr(): Promise<WhatsAppQrResult> {
     const qr = await getQr(this.pool, this.config.accountId, this.envelope);
-    if (!qr) {
-      throw new ServiceError(410, "QR_EXPIRED", "Msimbo wa QR umemalizika. Bonga upya.");
-    }
-    return qr;
+    return qr
+      ? { status: "ready", ...qr }
+      : { status: "pending", dataUrl: null, expiresAt: null };
   }
 
   async start(actorUserId?: string | null) {
@@ -140,7 +142,9 @@ export class ConnectionManager implements MessageSender {
       actorUserId,
       action: "connection.start",
     });
-    await this.ensureSocket();
+    if (this.socket?.status === "open") return this.getStatus();
+    await this.setOperationalStatus("connecting");
+    this.launchConnection();
     return this.getStatus();
   }
 
@@ -191,7 +195,8 @@ export class ConnectionManager implements MessageSender {
       actorUserId,
       action: "connection.reconnect",
     });
-    await this.ensureSocket();
+    await this.setOperationalStatus("connecting");
+    this.launchConnection();
     return this.getStatus();
   }
 
@@ -224,6 +229,21 @@ export class ConnectionManager implements MessageSender {
     }
     const message = await socket.sendMessage(jid, content);
     return { messageId: message?.key?.id ?? null };
+  }
+
+  private launchConnection(): void {
+    void this.ensureSocket().catch((error) => {
+      this.logger.error({ err: error }, "WhatsApp connection could not be started.");
+      if (!this.desiredConnected) return;
+      void this.setOperationalStatus("error", { errorCode: "CONNECTION_FAILED" }).catch(
+        (statusError) => {
+          this.logger.error(
+            { err: statusError },
+            "WhatsApp connection failure could not be recorded."
+          );
+        }
+      );
+    });
   }
 
   private async ensureSocket(): Promise<void> {

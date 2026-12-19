@@ -4,7 +4,6 @@ import { once } from "node:events";
 import type { AddressInfo } from "node:net";
 import { after, before, test } from "node:test";
 import { EncryptedEnvelope } from "./crypto.js";
-import { ServiceError } from "./errors.js";
 import type { ServiceLogger } from "./logger.js";
 import { createApp } from "./routes.js";
 
@@ -34,9 +33,11 @@ const pool = {
 const manager = {
   canSend: () => false,
   getStatus: async () => ({ status: "disconnected", connectedPhone: null }),
-  getQr: async () => {
-    throw new ServiceError(410, "QR_EXPIRED", "Msimbo wa QR umemalizika. Bonga upya.");
-  },
+  getQr: async () => ({
+    status: "pending" as const,
+    dataUrl: null,
+    expiresAt: null,
+  }),
   start: async () => ({ status: "connecting" }),
   stop: async () => ({ status: "disconnected" }),
   logout: async () => ({ status: "logged_out" }),
@@ -134,16 +135,13 @@ test("internal endpoints accept Railway forwarded client IP headers", async () =
   assert.equal(response.status, 200);
 });
 
-test("expired QR requests return 410 without logging an internal service failure", async () => {
+test("QR requests remain pollable while a code is being prepared", async () => {
   const response = await fetch(`${baseUrl}/internal/v1/connection/qr`, {
     headers: { "x-service-token": serviceToken },
   });
-  assert.equal(response.status, 410);
+  assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), {
-    error: {
-      code: "QR_EXPIRED",
-      message: "Msimbo wa QR umemalizika. Bonga upya.",
-    },
+    data: { status: "pending", dataUrl: null, expiresAt: null },
   });
 });
 
