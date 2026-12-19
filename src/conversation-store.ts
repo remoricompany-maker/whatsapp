@@ -9,6 +9,7 @@ export type SupportConversationState = {
   screen:
     | "language"
     | "guest_menu"
+    | "account_restricted"
     | "awaiting_pin"
     | "member_menu"
     | "group_menu"
@@ -29,10 +30,12 @@ export type SupportConversationState = {
     | "data_view";
   registered: boolean | null;
   accountStatus: string | null;
+  memberName?: string | null;
   hasAccessPin: boolean | null;
   accessToken: string | null;
   tokenExpiresAt: string | null;
   selectedGroupId: string | null;
+  selectedGroupName?: string | null;
   pendingAction: MemberDataAction | "group_menu" | null;
   currentAction?: MemberDataAction | null;
   returnScreen?: SupportConversationState["screen"] | null;

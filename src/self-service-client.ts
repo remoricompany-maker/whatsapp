@@ -13,6 +13,7 @@ export type MemberIdentity = {
 } | {
   registered: true;
   accountStatus: string;
+  fullName?: string | null;
   hasAccessPin: boolean;
 };
 

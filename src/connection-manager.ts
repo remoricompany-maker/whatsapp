@@ -160,6 +160,7 @@ export class ConnectionManager implements MessageSender {
   async logout(actorUserId?: string | null) {
     await setDesiredState(this.pool, this.config.accountId, "disconnected");
     this.desiredConnected = false;
+    await clearQr(this.pool, this.config.accountId);
 
     const socket = this.socket;
     if (socket) {

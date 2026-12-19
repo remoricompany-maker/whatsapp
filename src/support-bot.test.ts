@@ -6,7 +6,14 @@ import type {
   SupportConversationState,
   SupportConversationStore,
 } from "./conversation-store.js";
-import type { WhatsAppSelfServiceApi } from "./self-service-client.js";
+import {
+  SelfServiceError,
+  type MemberIdentity,
+  type MemberDataOptions,
+  type SupportGroup,
+  type WhatsAppGrant,
+  type WhatsAppSelfServiceApi,
+} from "./self-service-client.js";
 import {
   buildSupportReply,
   CustomerSupportBot,
@@ -393,4 +400,364 @@ test("requires a WhatsApp PIN before requesting and returning member data", asyn
     consentToSubmit: true,
   }]);
   assert.match(messages[messages.length - 1].text ?? "", /report-test/);
+});
+
+type HarnessConfig = {
+  jid?: string;
+  identity?: MemberIdentity;
+  verifyGrant?: WhatsAppGrant;
+  verifyError?: SelfServiceError;
+  groups?: SupportGroup[];
+  memberData?: (
+    action: string,
+    groupId?: string,
+    options?: MemberDataOptions
+  ) => unknown | Promise<unknown>;
+  supportError?: boolean;
+};
+
+function createHarness(config: HarnessConfig = {}) {
+  const jid = config.jid ?? "255712345678@s.whatsapp.net";
+  const inbound = new Map<string, "processing" | "sent" | "failed">();
+  const states = new Map<string, SupportConversationState>();
+  const messages: Array<{
+    jid: string;
+    text?: string;
+    interactive?: SupportInteractiveMessage;
+  }> = [];
+  const memberDataCalls: Array<{
+    token: string;
+    action: string;
+    groupId?: string;
+    options?: MemberDataOptions;
+  }> = [];
+  const pinCalls: string[] = [];
+  const supportCalls: Array<{ description: string; consentToSubmit: true }> = [];
+
+  const service: WhatsAppSelfServiceApi = {
+    async identify() {
+      return structuredClone(config.identity ?? { registered: false });
+    },
+    async verifyPin(_phone, pin) {
+      pinCalls.push(pin);
+      if (config.verifyError) throw config.verifyError;
+      return config.verifyGrant ?? {
+        accessToken: `grant-${pinCalls.length}`,
+        expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
+        sessionSeconds: 15 * 60,
+      };
+    },
+    async memberData<T>(
+      accessToken: string,
+      action: string,
+      groupId?: string,
+      options: MemberDataOptions = {}
+    ): Promise<T> {
+      memberDataCalls.push({ token: accessToken, action, groupId, options });
+      const result = await config.memberData?.(action, groupId, options);
+      if (result !== undefined) return result as T;
+      if (action === "groups") return (config.groups ?? []) as T;
+      if (action === "profile") {
+        return { fullName: "Asha Member", phoneLast4: "5678" } as T;
+      }
+      return {} as T;
+    },
+    async submitSupportReport(input) {
+      supportCalls.push({
+        description: input.description,
+        consentToSubmit: input.consentToSubmit,
+      });
+      if (config.supportError) {
+        throw new SelfServiceError("SUPPORT_UNAVAILABLE", 503);
+      }
+      return { reportId: "support-123", status: "received" };
+    },
+  };
+
+  const store: InboundMessageStore = {
+    async claim(id) {
+      if (inbound.has(id)) return false;
+      inbound.set(id, "processing");
+      return true;
+    },
+    async markSent(id) {
+      inbound.set(id, "sent");
+    },
+    async markFailed(id) {
+      inbound.set(id, "failed");
+    },
+  };
+  const sender: MessageSender = {
+    canSend: () => true,
+    async sendText(targetJid, text) {
+      messages.push({ jid: targetJid, text });
+      return {};
+    },
+    async sendInteractive(targetJid, interactive) {
+      messages.push({ jid: targetJid, interactive });
+      return {};
+    },
+  };
+  const conversations: SupportConversationStore = {
+    async get(targetJid) {
+      const state = states.get(targetJid);
+      return state ? structuredClone(state) : null;
+    },
+    async save(targetJid, state) {
+      states.set(targetJid, structuredClone(state));
+    },
+  };
+  const makeBot = () =>
+    new CustomerSupportBot(store, sender, { conversations, selfService: service });
+  let bot = makeBot();
+  let sequence = 0;
+
+  return {
+    jid,
+    messages,
+    memberDataCalls,
+    pinCalls,
+    supportCalls,
+    service,
+    state() {
+      const state = states.get(jid);
+      return state ? structuredClone(state) : null;
+    },
+    saveState(state: SupportConversationState) {
+      states.set(jid, structuredClone(state));
+    },
+    restart() {
+      bot = new CustomerSupportBot(store, sender, {
+        conversations,
+        selfService: service,
+      });
+    },
+    send(text: string, options: { fromMe?: boolean; id?: string } = {}) {
+      return bot.handle({
+        id: options.id ?? `harness-${++sequence}`,
+        remoteJid: jid,
+        fromMe: options.fromMe ?? false,
+        text,
+      });
+    },
+    allText() {
+      return messages
+        .map((entry) => entry.text ?? JSON.stringify(entry.interactive ?? {}))
+        .join("\n");
+    },
+    lastInteractive() {
+      return [...messages].reverse().find((entry) => entry.interactive)?.interactive;
+    },
+    messageCount() {
+      return messages.length;
+    },
+  };
+}
+
+const groupA: SupportGroup = {
+  id: "00000000-0000-4000-8000-000000000001",
+  name: "Savings Group",
+  status: "active",
+  role: "member",
+  membership_status: "active",
+};
+const groupB: SupportGroup = {
+  id: "00000000-0000-4000-8000-000000000002",
+  name: "Emergency Group",
+  status: "active",
+  role: "treasurer",
+  membership_status: "active",
+};
+const activeMember: MemberIdentity = {
+  registered: true,
+  accountStatus: "active",
+  fullName: "Asha Member",
+  hasAccessPin: true,
+};
+
+test("greets an identified member, persists language across a restart, and restricts inactive accounts", async () => {
+  const harness = createHarness({ identity: activeMember });
+  await harness.send("hello");
+  await harness.send("LANGUAGE_EN");
+  assert.match(harness.allText(), /Welcome back, Asha Member/);
+  assert.equal(harness.state()?.language, "en");
+
+  harness.restart();
+  await harness.send("MENU");
+  assert.match(harness.allText(), /Welcome back, Asha Member/);
+  assert.match(harness.allText(), /Member services/);
+
+  const inactive = createHarness({
+    jid: "255712345679@s.whatsapp.net",
+    identity: {
+      registered: true,
+      accountStatus: "suspended",
+      fullName: "Inactive Member",
+      hasAccessPin: true,
+    },
+  });
+  await inactive.send("MENU");
+  assert.equal(inactive.state()?.screen, "account_restricted");
+  assert.match(inactive.allText(), /imesitishwa|suspended/i);
+  assert.doesNotMatch(inactive.allText(), /Member services/);
+  await inactive.send("DATA_PROFILE");
+  assert.equal(inactive.memberDataCalls.length, 0);
+});
+
+test("handles no-group, one-group and multiple-group navigation with safe switching", async () => {
+  const none = createHarness({ identity: activeMember, groups: [] });
+  await none.send("MENU");
+  await none.send("LANGUAGE_EN");
+  await none.send("GROUP_MENU");
+  await none.send("1234");
+  assert.equal(none.state()?.screen, "group_menu");
+  assert.match(none.allText(), /no active group memberships/i);
+
+  const one = createHarness({ identity: activeMember, groups: [groupA] });
+  await one.send("MENU");
+  await one.send("LANGUAGE_EN");
+  await one.send("GROUP_MENU");
+  await one.send("1234");
+  assert.equal(one.state()?.selectedGroupId, groupA.id);
+  assert.match(one.allText(), /Selected group: Savings Group/);
+  await one.send("DATA_GROUP_OVERVIEW");
+  assert.ok(one.memberDataCalls.some((call) =>
+    call.action === "group_overview" && call.groupId === groupA.id
+  ));
+
+  const many = createHarness({ identity: activeMember, groups: [groupA, groupB] });
+  await many.send("MENU");
+  await many.send("LANGUAGE_EN");
+  await many.send("GROUP_MENU");
+  await many.send("1234");
+  assert.equal(many.state()?.screen, "selecting_group");
+  await many.send(groupB.id);
+  assert.equal(many.state()?.selectedGroupId, groupB.id);
+  await many.send("SWITCH_GROUP");
+  assert.equal(many.state()?.screen, "selecting_group");
+  const picker = many.lastInteractive();
+  assert.ok(picker && "list" in picker);
+  if (picker && "list" in picker) {
+    assert.equal(picker.list.sections[0].rows.length, 2);
+  }
+  await many.send("1");
+  assert.equal(many.state()?.selectedGroupId, groupA.id);
+  await many.send("SWITCH_GROUP");
+  await many.send("00000000-0000-4000-8000-999999999999");
+  assert.match(many.allText(), /no longer an active membership/i);
+  assert.notEqual(many.state()?.selectedGroupId, "00000000-0000-4000-8000-999999999999");
+});
+
+test("prompts for a new PIN after expiry and clears access to an unauthorised group", async () => {
+  const harness = createHarness({
+    identity: activeMember,
+    groups: [groupA],
+    memberData(action) {
+      if (action === "group_overview") {
+        throw new SelfServiceError("GROUP_ACCESS_DENIED", 403);
+      }
+      return undefined;
+    },
+  });
+  await harness.send("MENU");
+  await harness.send("LANGUAGE_EN");
+  await harness.send("GROUP_MENU");
+  await harness.send("1234");
+  await harness.send("DATA_GROUP_OVERVIEW");
+  assert.match(harness.allText(), /cannot view that group/i);
+  assert.equal(harness.state()?.selectedGroupId, null);
+
+  const state = harness.state();
+  assert.ok(state);
+  harness.saveState({
+    ...state!,
+    tokenExpiresAt: new Date(Date.now() - 1000).toISOString(),
+  });
+  const callsBeforeExpiry = harness.memberDataCalls.length;
+  await harness.send("DATA_CONTRIBUTIONS");
+  assert.equal(harness.memberDataCalls.length, callsBeforeExpiry);
+  assert.equal(harness.state()?.screen, "awaiting_pin");
+  assert.match(harness.allText(), /Verify your PIN/i);
+});
+
+test("formats authoritative record dates and currency and reports service failures honestly", async () => {
+  const financial = createHarness({
+    identity: activeMember,
+    groups: [groupA],
+    memberData(action) {
+      if (action === "contributions") {
+        return {
+          currency: "USD",
+          totals: [{ recorded_total: "150", pending_total: "0" }],
+          records: [{
+            category: "savings",
+            amount: "150",
+            status: "recorded",
+            createdAt: "2026-01-05T10:30:00.000Z",
+          }],
+        };
+      }
+      return undefined;
+    },
+  });
+  await financial.send("MENU");
+  await financial.send("LANGUAGE_EN");
+  await financial.send("START_PIN");
+  await financial.send("1234");
+  await financial.send("DATA_CONTRIBUTIONS");
+  assert.match(financial.allText(), /2026-01-05/);
+  assert.match(financial.allText(), /150 USD/);
+
+  const notifications = createHarness({
+    identity: activeMember,
+    groups: [groupA],
+    memberData(action) {
+      if (action === "notifications") {
+        throw new SelfServiceError("NOTIFICATIONS_UNAVAILABLE", 503);
+      }
+      return undefined;
+    },
+  });
+  await notifications.send("MENU");
+  await notifications.send("LANGUAGE_EN");
+  await notifications.send("START_PIN");
+  await notifications.send("1234");
+  await notifications.send("DATA_NOTIFICATIONS");
+  assert.match(notifications.allText(), /temporarily unavailable/i);
+
+  const support = createHarness({ identity: activeMember, supportError: true });
+  await support.send("MENU");
+  await support.send("LANGUAGE_EN");
+  await support.send("SUPPORT_START");
+  await support.send("SUPPORT_TOPIC_NYINGINE");
+  await support.send("The menu is not loading");
+  await support.send("SUPPORT_CONFIRM");
+  assert.equal(support.supportCalls.length, 1);
+  assert.match(support.allText(), /no ticket was created/i);
+  assert.equal(support.state()?.screen, "awaiting_support_confirmation");
+});
+
+test("handles invalid menu choices and ignores sent/OTP messages without changing context", async () => {
+  const harness = createHarness();
+  await harness.send("MENU");
+  assert.equal(harness.state()?.screen, "guest_menu");
+  await harness.send("LANGUAGE_EN");
+  assert.equal(harness.state()?.language, "en");
+  const beforeInvalid = harness.messageCount();
+  await harness.send("99");
+  assert.ok(harness.messageCount() > beforeInvalid);
+  assert.match(harness.allText(), /not on this menu/i);
+  assert.equal(harness.state()?.screen, "guest_menu");
+
+  const beforeSent = harness.messageCount();
+  assert.equal(await harness.send("MENU", { fromMe: true }), "ignored");
+  assert.equal(harness.messageCount(), beforeSent);
+
+  await harness.send("GUEST_ABOUT");
+  assert.equal(harness.state()?.screen, "guest_page");
+  assert.deepEqual(harness.state()?.menuOptions, []);
+  await harness.send("1");
+  assert.equal(harness.state()?.screen, "guest_page");
+  await harness.send("BACK");
+  assert.equal(harness.state()?.screen, "guest_menu");
 });

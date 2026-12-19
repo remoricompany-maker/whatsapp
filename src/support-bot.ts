@@ -250,22 +250,16 @@ export class CustomerSupportBot {
       await conversations.save(message.remoteJid, startedState);
       if (this.isExplicitMenuRequest(text)) {
         startedState.language = isEnglish(text) ? "en" : "sw";
-        startedState.screen = this.isActiveMember(startedState) ? "member_menu" : "guest_menu";
         await this.saveAndReply(message.remoteJid, startedState, () =>
-          this.isActiveMember(startedState)
-            ? this.sendMemberMenu(message.remoteJid, startedState)
-            : this.sendGuestMenu(message.remoteJid, startedState)
+          this.sendEntryMenu(message.remoteJid, startedState)
         );
         return;
       }
       const initialLanguage = this.languageChoice(text, true);
       if (initialLanguage) {
         startedState.language = initialLanguage;
-        startedState.screen = this.isActiveMember(startedState) ? "member_menu" : "guest_menu";
         await this.saveAndReply(message.remoteJid, startedState, () =>
-          this.isActiveMember(startedState)
-            ? this.sendMemberMenu(message.remoteJid, startedState)
-            : this.sendGuestMenu(message.remoteJid, startedState)
+          this.sendEntryMenu(message.remoteJid, startedState)
         );
         return;
       }
@@ -276,13 +270,10 @@ export class CustomerSupportBot {
     const languageChoice = this.languageChoice(text, state.screen === "language");
     if (languageChoice) {
       state.language = languageChoice;
-      state.screen = this.isActiveMember(state) ? "member_menu" : "guest_menu";
       state.pendingAction = null;
       state.returnScreen = null;
       await this.saveAndReply(message.remoteJid, state, () =>
-        this.isActiveMember(state)
-          ? this.sendMemberMenu(message.remoteJid, state)
-          : this.sendGuestMenu(message.remoteJid, state)
+        this.sendEntryMenu(message.remoteJid, state)
       );
       return;
     }
@@ -310,7 +301,11 @@ export class CustomerSupportBot {
       !this.isMenuRequest(text) &&
       !/^(back|nyuma|cancel|ghairi)$/i.test(text)
     ) {
-      await this.handleGroupSelection(message.remoteJid, text, state);
+      await this.handleGroupSelection(
+        message.remoteJid,
+        this.menuSelection(text, state) ?? text,
+        state
+      );
       return;
     }
     if (
@@ -330,7 +325,6 @@ export class CustomerSupportBot {
     }
 
     if (this.isMenuRequest(text) || text === "MAIN_MENU") {
-      state.screen = this.isActiveMember(state) ? "member_menu" : "guest_menu";
       state.pendingAction = null;
       state.currentAction = null;
       state.returnScreen = null;
@@ -338,9 +332,7 @@ export class CustomerSupportBot {
       state.dateFrom = null;
       state.dateTo = null;
       await this.saveAndReply(message.remoteJid, state, () =>
-        this.isActiveMember(state)
-          ? this.sendMemberMenu(message.remoteJid, state)
-          : this.sendGuestMenu(message.remoteJid, state)
+        this.sendEntryMenu(message.remoteJid, state)
       );
       return;
     }
@@ -355,7 +347,13 @@ export class CustomerSupportBot {
       return;
     }
 
-    text = this.menuSelection(text, state) ?? text;
+    const rawText = text;
+    const mappedSelection = this.menuSelection(text, state);
+    if (!mappedSelection && state.menuOptions?.length && /^\d+$/.test(rawText)) {
+      await this.sendInvalidSelection(message.remoteJid, state);
+      return;
+    }
+    text = mappedSelection ?? rawText;
 
     if (this.isLanguageRequest(text) || text === "LANGUAGE") {
       state.screen = "language";
@@ -375,7 +373,9 @@ export class CustomerSupportBot {
           ? "contributions"
           : state.screen === "financial_menu"
             ? "financial_history"
-            : null;
+            : state.screen === "group_menu"
+              ? "group_ledger"
+              : null;
       }
       if (state.screen !== "data_view") {
         state.returnScreen = state.screen;
@@ -481,14 +481,12 @@ export class CustomerSupportBot {
       return;
     }
 
-    const language = this.language(state);
     const faqText = this.faqChoice(text);
-    const reply = state.registered && state.accountStatus !== "active"
-      ? language === "sw"
-        ? "⚠️ Akaunti yako bado haijaanza kutumika. Kamilisha hatua za uthibitishaji kwenye programu au wasiliana na msaada."
-        : "⚠️ Your account is not active yet. Complete verification in the app or contact support."
-      : buildSupportReply(faqText, language);
-    await this.sender.sendText(message.remoteJid, reply);
+    if (state.registered === true && !this.isActiveMember(state)) {
+      await this.sendMemberStatus(message.remoteJid, state);
+      return;
+    }
+    await this.sender.sendText(message.remoteJid, buildSupportReply(faqText, this.language(state)));
   }
 
   private async startConversation(remoteJid: string): Promise<SupportConversationState> {
@@ -506,6 +504,7 @@ export class CustomerSupportBot {
         ...this.emptyState(language),
         registered: true,
         accountStatus: identity.accountStatus,
+        memberName: identity.fullName ?? null,
         hasAccessPin: identity.hasAccessPin,
       };
     } catch (error) {
@@ -520,10 +519,12 @@ export class CustomerSupportBot {
       screen: "language",
       registered: null,
       accountStatus: null,
+      memberName: null,
       hasAccessPin: null,
       accessToken: null,
       tokenExpiresAt: null,
       selectedGroupId: null,
+      selectedGroupName: null,
       pendingAction: null,
       currentAction: null,
       returnScreen: null,
@@ -550,6 +551,67 @@ export class CustomerSupportBot {
         },
       },
       "Chagua lugha / Choose language:\n1. Kiswahili (reply 1 or Kiswahili)\n2. English (reply 2 or English)"
+    );
+  }
+
+  private async sendEntryMenu(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    if (state.registered === true && !this.isActiveMember(state)) {
+      await this.sendMemberStatus(remoteJid, state);
+      return;
+    }
+    if (this.isActiveMember(state)) {
+      await this.sendMemberMenu(remoteJid, state);
+      return;
+    }
+    await this.sendGuestMenu(remoteJid, state);
+  }
+
+  private async sendMemberStatus(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    const sw = this.language(state) === "sw";
+    const status = state.accountStatus ?? "pending_verification";
+    const detail = status === "pending_verification"
+      ? (sw
+          ? "Akaunti yako bado inasubiri uthibitishaji. Kamilisha hatua za uthibitishaji kwenye programu rasmi kabla ya kutumia huduma za mwanachama."
+          : "Your account is still awaiting verification. Complete verification in the official app before using member services.")
+      : status === "suspended"
+        ? (sw
+            ? "Akaunti yako imesitishwa kwa muda. Huduma za mwanachama hazipatikani hadi akaunti irudishwe."
+            : "Your account is temporarily suspended. Member services are unavailable until it is reinstated.")
+        : status === "deletion_pending"
+          ? (sw
+              ? "Akaunti yako iko katika mchakato wa kufutwa. Huduma za mwanachama hazipatikani."
+              : "Your account is pending deletion. Member services are unavailable.")
+          : (sw
+              ? "Akaunti yako haiko tayari kutumia huduma za mwanachama kwa sasa."
+              : "Your account is not ready for member services right now.");
+    const name = state.memberName?.trim();
+    const body = `${sw ? "👋" : "👋"} ${sw ? "Habari" : "Hello"}${name ? `, ${name}` : ""}\n${detail}\n\n${sw ? "Hakuna taarifa binafsi zilizooneshwa." : "No private information was shown."}`;
+    state.screen = "account_restricted";
+    state.pendingAction = null;
+    state.currentAction = null;
+    state.menuOptions = [];
+    await this.saveAndReply(remoteJid, state, () =>
+      this.sendInteractive(
+        remoteJid,
+        {
+          replyButtons: {
+            body,
+            footer: sw ? "Usitume PIN, OTP wala nenosiri." : "Never send your PIN, OTP, or password.",
+            buttons: [
+              { id: "SUPPORT_START", text: sw ? "Omba msaada" : "Get help" },
+              { id: "BACK", text: sw ? "Nyuma" : "Back" },
+              { id: "MAIN_MENU", text: sw ? "Menyu kuu" : "Main menu" },
+            ],
+          },
+        },
+        `${body}\n${sw ? "Tuma SUPPORT_START kuomba msaada, BACK kurudi, au MENU kwa menyu kuu." : "Send SUPPORT_START for help, BACK to return, or MENU for the main menu."}`
+      )
     );
   }
 
@@ -585,9 +647,12 @@ export class CustomerSupportBot {
     state: SupportConversationState
   ): Promise<void> {
     const sw = this.language(state) === "sw";
-    const greeting = sw
-      ? "👋 Karibu kwenye huduma ya mwanachama."
-      : "👋 Welcome to member services.";
+    const name = state.memberName?.trim();
+    const greeting = name
+      ? (sw ? `👋 Karibu tena, ${name}.` : `👋 Welcome back, ${name}.`)
+      : (sw
+          ? "👋 Karibu kwenye huduma ya mwanachama."
+          : "👋 Welcome to member services.");
     state.screen = "member_menu";
     const rows = [
       { id: "ACCOUNT_MENU", title: sw ? "Akaunti yangu" : "My account" },
@@ -627,9 +692,8 @@ export class CustomerSupportBot {
     body: string,
     rows: Array<{ id: string; title: string; description?: string }>
   ): Promise<void> {
-    const footer = this.language(
-      (await this.options.conversations?.get(remoteJid)) ?? this.emptyState("sw")
-    ) === "sw"
+    const sw = this.language(state) === "sw";
+    const footer = sw
       ? "Nyuma: BACK · Menyu kuu: MENU · Msaada: HELP"
       : "Back: BACK · Main menu: MENU · Help: HELP";
     const normalizedRows = rows.map((row) => ({
@@ -648,9 +712,7 @@ export class CustomerSupportBot {
         list: {
           title: title.slice(0, 24),
           body,
-          buttonText: this.language(
-            (await this.options.conversations?.get(remoteJid)) ?? this.emptyState("sw")
-          ) === "sw" ? "Chagua" : "Choose",
+          buttonText: sw ? "Chagua" : "Choose",
           footer,
           sections: [{ rows: normalizedRows }],
         },
@@ -665,6 +727,8 @@ export class CustomerSupportBot {
     body: string
   ): Promise<void> {
     const sw = this.language(state) === "sw";
+    state.menuOptions = [];
+    await this.options.conversations?.save(remoteJid, state);
     await this.sendInteractive(
       remoteJid,
       {
@@ -705,7 +769,13 @@ export class CustomerSupportBot {
       },
       group_menu: {
         title: sw ? "Vikundi vyangu" : "My groups",
-        body: sw ? "Taarifa za kikundi zinahitaji PIN na uanachama hai." : "Group information requires your PIN and active membership.",
+        body: state.selectedGroupName
+          ? (sw
+              ? `Kikundi kilichochaguliwa: ${state.selectedGroupName}. Taarifa zote za kikundi zinahitaji uanachama hai.`
+              : `Selected group: ${state.selectedGroupName}. All group data requires active membership.`)
+          : (sw
+              ? "Taarifa za kikundi zinahitaji PIN na uanachama hai."
+              : "Group information requires your PIN and active membership."),
         rows: [
           { id: "SWITCH_GROUP", title: sw ? "Chagua/badili kikundi" : "Select/switch group" },
           { id: "DATA_GROUP_OVERVIEW", title: sw ? "Muhtasari wa kikundi" : "Group overview" },
@@ -906,6 +976,10 @@ export class CustomerSupportBot {
     state.dateFrom = null;
     state.dateTo = null;
     state.screen = screen;
+    if (screen === "group_menu") {
+      await this.openGroupMenu(remoteJid, state);
+      return;
+    }
     await this.saveAndReply(remoteJid, state, () =>
       this.sendSubmenu(remoteJid, state)
     );
@@ -955,6 +1029,10 @@ export class CustomerSupportBot {
     } else {
       state.screen = this.isActiveMember(state) ? "member_menu" : "guest_menu";
     }
+    if (state.registered === true && !this.isActiveMember(state) && !backToData) {
+      await this.sendMemberStatus(remoteJid, state);
+      return;
+    }
     await this.saveAndReply(remoteJid, state, () =>
       backToData
         ? this.rerunCurrentAction(remoteJid, state)
@@ -964,6 +1042,30 @@ export class CustomerSupportBot {
           ? this.sendMemberMenu(remoteJid, state)
           : this.sendSubmenu(remoteJid, state)
     );
+  }
+
+  private async sendInvalidSelection(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    await this.sender.sendText(
+      remoteJid,
+      this.language(state) === "sw"
+        ? "⚠️ Chaguo halipo kwenye menyu hii. Tuma tena namba iliyoonyeshwa, BACK kurudi, au MENU kwa menyu kuu."
+        : "⚠️ That choice is not on this menu. Send a displayed number, BACK to return, or MENU for the main menu."
+    );
+    const current = state.screen;
+    if (current === "guest_menu") {
+      await this.sendGuestMenu(remoteJid, state);
+    } else if (current === "member_menu") {
+      await this.sendMemberMenu(remoteJid, state);
+    } else if (current === "group_menu") {
+      await this.sendSubmenu(remoteJid, state);
+    } else if (current === "selecting_group" && state.pendingAction) {
+      await this.openGroupPicker(remoteJid, state);
+    } else {
+      await this.sendEntryMenu(remoteJid, state);
+    }
   }
 
   private async sendContextualHelp(
@@ -991,6 +1093,79 @@ export class CustomerSupportBot {
               ? "Chagua kipengee kwenye menyu, tuma BACK kurudi au MENU kufungua menyu kuu."
               : "Choose an item from the menu, send BACK to return, or MENU for the main menu.");
     await this.sender.sendText(remoteJid, body);
+  }
+
+  private async openGroupMenu(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    if (!this.validGrant(state)) {
+      state.pendingAction = "group_menu";
+      state.screen = "member_menu";
+      await this.options.conversations?.save(remoteJid, state);
+      await this.promptForPin(remoteJid, state);
+      return;
+    }
+    let groups: SupportGroup[];
+    try {
+      groups = await this.getGroups(state);
+    } catch (error) {
+      if (!(error instanceof SelfServiceError)) throw error;
+      this.options.onServiceError?.(error.code, error.status);
+      if (error.code === "SESSION_EXPIRED") {
+        state.accessToken = null;
+        state.tokenExpiresAt = null;
+        state.pendingAction = "group_menu";
+        state.screen = "member_menu";
+        await this.options.conversations?.save(remoteJid, state);
+        await this.promptForPin(remoteJid, state);
+        return;
+      }
+      await this.sendTemporaryError(remoteJid, state);
+      return;
+    }
+    if (!groups.length) {
+      state.selectedGroupId = null;
+      state.selectedGroupName = null;
+      state.screen = "group_menu";
+      await this.saveAndReply(remoteJid, state, () =>
+        this.sendPage(
+          remoteJid,
+          state,
+          this.language(state) === "sw"
+            ? "👥 Akaunti hii haina uanachama wa kikundi unaotumika. Huduma za kikundi hazipatikani kwa sasa."
+            : "👥 This account has no active group memberships. Group services are not available right now."
+        )
+      );
+      return;
+    }
+    const selected = groups.find((group) => group.id === state.selectedGroupId);
+    if (selected) {
+      state.selectedGroupId = selected.id;
+      state.selectedGroupName = selected.name;
+      state.screen = "group_menu";
+      await this.saveAndReply(remoteJid, state, () =>
+        this.sendSubmenu(remoteJid, state)
+      );
+      return;
+    }
+    if (groups.length === 1) {
+      state.selectedGroupId = groups[0].id;
+      state.selectedGroupName = groups[0].name;
+      state.screen = "group_menu";
+      await this.saveAndReply(remoteJid, state, () =>
+        this.sendSubmenu(remoteJid, state)
+      );
+      return;
+    }
+    state.selectedGroupId = null;
+    state.selectedGroupName = null;
+    state.page = 1;
+    state.pendingAction = "group_menu";
+    state.screen = "group_menu";
+    await this.saveAndReply(remoteJid, state, () =>
+      this.openGroupPicker(remoteJid, state)
+    );
   }
 
   private async openGroupPicker(
@@ -1256,8 +1431,20 @@ export class CustomerSupportBot {
     } catch (error) {
       if (!(error instanceof SelfServiceError)) throw error;
       this.options.onServiceError?.(error.code, error.status);
-      await this.sendTemporaryError(remoteJid, state);
+      await this.sendSupportError(remoteJid, state);
     }
+  }
+
+  private async sendSupportError(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    await this.sender.sendText(
+      remoteJid,
+      this.language(state) === "sw"
+        ? "⚠️ Ombi la msaada halikutumwa na hakuna tiketi iliyoundwa. Tuma SUPPORT_CONFIRM tena au tuma GHAIRI, au tumia msaada kwenye programu rasmi."
+        : "⚠️ Your support request was not submitted and no ticket was created. Send SUPPORT_CONFIRM to try again, CANCEL to stop, or use support in the official app."
+    );
   }
 
   private async promptForPin(
@@ -1272,6 +1459,7 @@ export class CustomerSupportBot {
         state.accountStatus = identity.registered
           ? identity.accountStatus
           : null;
+        state.memberName = identity.registered ? identity.fullName ?? null : null;
         state.hasAccessPin = identity.registered
           ? identity.hasAccessPin
           : false;
@@ -1359,7 +1547,7 @@ export class CustomerSupportBot {
         const command = this.commandForAction(pendingAction);
         if (command) await this.handleMemberAction(remoteJid, command, state);
       } else if (pendingAction === "group_menu") {
-        await this.openGroupPicker(remoteJid, state);
+        await this.openGroupMenu(remoteJid, state);
       } else {
         await this.sendMemberMenu(remoteJid, state);
       }
@@ -1448,6 +1636,7 @@ export class CustomerSupportBot {
     }
     if (groups.length === 1) {
       state.selectedGroupId = groups[0].id;
+      state.selectedGroupName = groups[0].name;
       await this.options.conversations?.save(remoteJid, state);
       await this.sendMemberData(remoteJid, state, action, groups[0].id);
       return;
@@ -1504,6 +1693,7 @@ export class CustomerSupportBot {
     }
     const pendingAction = state.pendingAction;
     state.selectedGroupId = groupId;
+    state.selectedGroupName = selectedGroup.name;
     state.pendingAction = null;
     state.screen = state.returnScreen ?? "member_menu";
     await this.options.conversations?.save(remoteJid, state);
@@ -1548,6 +1738,12 @@ export class CustomerSupportBot {
     const visibleGroups = groups.slice(start, start + GROUP_PAGE_SIZE);
     const hasPrevious = page > 1;
     const hasNext = start + GROUP_PAGE_SIZE < groups.length;
+    state.menuOptions = visibleGroups.map((group) => ({
+      id: group.id,
+      title: group.name.slice(0, 24),
+    }));
+    state.pageHasMore = hasNext;
+    await this.options.conversations?.save(remoteJid, state);
     await this.sendInteractive(
       remoteJid,
       {
@@ -1567,7 +1763,7 @@ export class CustomerSupportBot {
           }],
         },
       },
-      `${title}:\n${visibleGroups.map((group) => `${group.name}: ${group.id}`).join("\n")}`
+      `${title}:\n${visibleGroups.map((group, index) => `${index + 1}. ${group.name}`).join("\n")}`
     );
     if (hasPrevious || hasNext) {
       const buttons = [];
@@ -1720,6 +1916,7 @@ export class CustomerSupportBot {
       }
       if (error.code === "GROUP_ACCESS_DENIED") {
         state.selectedGroupId = null;
+        state.selectedGroupName = null;
         await this.options.conversations?.save(remoteJid, state);
         await this.sender.sendText(
           remoteJid,
@@ -1744,6 +1941,7 @@ export class CustomerSupportBot {
     state: SupportConversationState
   ): string {
     const sw = this.language(state) === "sw";
+    const currency = this.currencyFor(data);
     if (action === "profile") {
       return sw
         ? `👤 *Akaunti yako*\nJina: ${String(data.fullName ?? "—")}\nNamba inayoishia: ${String(data.phoneLast4 ?? "—")}`
@@ -1773,7 +1971,7 @@ export class CustomerSupportBot {
         ? data.records as Array<Record<string, unknown>>
         : [];
       return `${sw ? "🏦 *Akiba zako*" : "🏦 *Your savings*"}\n${records.length
-        ? records.map((entry) => `• ${this.statusLabel(entry.status, sw)}: ${this.formatCurrency(entry.total)} TZS (${String(entry.records ?? 0)} ${sw ? "rekodi" : "records"})`).join("\n")
+        ? records.map((entry) => `• ${this.statusLabel(entry.status, sw)}: ${this.formatCurrency(entry.total)} ${currency} (${String(entry.records ?? 0)} ${sw ? "rekodi" : "records"})`).join("\n")
         : (sw ? "Hakuna rekodi za akiba." : "No savings records.")}`;
     }
     if (action === "loan_balance" || action === "pending_repayments") {
@@ -1783,9 +1981,9 @@ export class CustomerSupportBot {
       const heading = action === "loan_balance"
         ? (sw ? "💳 *Salio la mikopo*" : "💳 *Loan balance*")
         : (sw ? "⏳ *Marejesho yanayosubiri*" : "⏳ *Pending repayments*");
-      const balance = `${sw ? "Salio lote" : "Total outstanding"}: ${this.formatCurrency(data.outstandingBalance)} TZS`;
+      const balance = `${sw ? "Salio lote" : "Total outstanding"}: ${this.formatCurrency(data.outstandingBalance)} ${currency}`;
       const lines = records.map((entry) =>
-        `• ${String(entry.due_date ?? "—")}: ${this.formatCurrency(entry.outstanding)} TZS`
+        `• ${this.dateLabel(entry.due_date)}: ${this.formatCurrency(entry.outstanding)} ${currency}`
       );
       return `${heading}\n${balance}${lines.length ? `\n${lines.join("\n")}` : ""}`;
     }
@@ -1810,10 +2008,10 @@ export class CustomerSupportBot {
         const status = this.statusLabel(entry.status, sw);
         const metric = entry.total ?? entry.value ?? entry.requested_amount ??
           entry.applications ?? entry.records ?? entry.shares ?? "—";
-        return `• ${status}: ${this.formatCurrency(metric)}`;
+        return `• ${status}: ${this.formatCurrency(metric)} ${currency}`;
       });
       const balance = data.outstandingBalance !== undefined
-        ? `\n${sw ? "Salio linalosubiri" : "Outstanding"}: ${this.formatCurrency(data.outstandingBalance)} TZS`
+        ? `\n${sw ? "Salio linalosubiri" : "Outstanding"}: ${this.formatCurrency(data.outstandingBalance)} ${currency}`
         : "";
       return `📊 *${title}*${balance}\n${lines.length ? lines.join("\n") : (sw ? "Hakuna rekodi." : "No records.")}`;
     }
@@ -1824,8 +2022,16 @@ export class CustomerSupportBot {
       const totals = data.totals && typeof data.totals === "object"
         ? data.totals as Record<string, unknown>
         : {};
-      return `${sw ? "📚 *Daftari la fedha*" : "📚 *Group ledger*"}\n${sw ? "Jumla ya miamala" : "Totals"}: ${this.formatCurrency(totals.totalDebits)} / ${this.formatCurrency(totals.totalCredits)} ${String(data.currency ?? "TZS")}\n${entries.length
-        ? entries.map((entry) => `• ${String(entry.createdAt ?? "")} · ${this.formatCurrency(entry.amount)} ${String(data.currency ?? "TZS")} · ${this.statusLabel(entry.status, sw)}`).join("\n")
+      return `${sw ? "📚 *Daftari la fedha*" : "📚 *Group ledger*"}\n${sw ? "Jumla ya miamala" : "Totals"}: ${this.formatCurrency(totals.totalDebits)} / ${this.formatCurrency(totals.totalCredits)} ${currency}\n${entries.length
+        ? entries.map((entry) => {
+            const reference = typeof entry.reference === "string" && entry.reference.trim()
+              ? ` · ${sw ? "Rejea" : "Ref"} ${entry.reference.trim().slice(0, 24)}`
+              : "";
+            const description = typeof entry.description === "string" && entry.description.trim()
+              ? ` ${entry.description.trim().slice(0, 48)}`
+              : "";
+            return `• ${this.dateLabel(entry.createdAt ?? entry.date)} ·${description} ${this.formatCurrency(entry.amount)} ${currency}${reference} · ${this.statusLabel(entry.status, sw)}`;
+          }).join("\n")
         : (sw ? "Hakuna miamala kwenye kipindi hiki." : "No ledger entries for this period.")}`;
     }
     if (action === "group_members" || action === "group_roles" || action === "group_activity" ||
@@ -1844,8 +2050,8 @@ export class CustomerSupportBot {
         ? records.map((entry) => {
             const name = entry.fullName ?? entry.label ?? entry.kind ?? entry.type ?? "—";
             const role = entry.role ? ` · ${this.roleLabel(String(entry.role), sw)}` : "";
-            const amount = entry.amount !== undefined ? ` · ${this.formatCurrency(entry.amount)} TZS` : "";
-            return `• ${String(entry.createdAt ?? entry.joinedAt ?? "")} ${String(name)}${role}${amount}`;
+            const amount = entry.amount !== undefined ? ` · ${this.formatCurrency(entry.amount)} ${currency}` : "";
+            return `• ${this.dateLabel(entry.createdAt ?? entry.joinedAt ?? entry.date)} ${String(name)}${role}${amount} · ${this.statusLabel(entry.status, sw)}`;
           }).join("\n")
         : (sw ? "Hakuna rekodi." : "No records.")}`;
     }
@@ -1859,8 +2065,8 @@ export class CustomerSupportBot {
       const recorded = this.formatCurrency(totals.recorded_total);
       const pending = this.formatCurrency(totals.pending_total);
       return sw
-        ? `💰 *Michango yako*\nImethibitishwa: ${recorded} TZS\nInasubiri: ${pending} TZS\n\n${records.length ? records.map((entry) => `• ${this.categoryLabel(entry.category, true)}: ${this.formatCurrency(entry.amount)} TZS · ${this.statusLabel(entry.status, true)}`).join("\n") : "Hakuna rekodi za michango."}`
-        : `💰 *Your contributions*\nRecorded: ${recorded} TZS\nPending verification: ${pending} TZS\n\n${records.length ? records.map((entry) => `• ${this.categoryLabel(entry.category, false)}: ${this.formatCurrency(entry.amount)} TZS · ${this.statusLabel(entry.status, false)}`).join("\n") : "No contribution records."}`;
+        ? `💰 *Michango yako*\nImethibitishwa: ${recorded} ${currency}\nInasubiri: ${pending} ${currency}\n\n${records.length ? records.map((entry) => `• ${this.dateLabel(entry.createdAt)} · ${this.categoryLabel(entry.category, true)}: ${this.formatCurrency(entry.amount)} ${currency} · ${this.statusLabel(entry.status, true)}`).join("\n") : "Hakuna rekodi za michango."}`
+        : `💰 *Your contributions*\nRecorded: ${recorded} ${currency}\nPending verification: ${pending} ${currency}\n\n${records.length ? records.map((entry) => `• ${this.dateLabel(entry.createdAt)} · ${this.categoryLabel(entry.category, false)}: ${this.formatCurrency(entry.amount)} ${currency} · ${this.statusLabel(entry.status, false)}`).join("\n") : "No contribution records."}`;
     }
     if (action === "shares") {
       const totals = data.totals && typeof data.totals === "object"
@@ -1870,22 +2076,22 @@ export class CustomerSupportBot {
         ? data.records as Array<Record<string, unknown>>
         : [];
       return sw
-        ? `📊 *Hisa zako*\nHisa zilizothibitishwa: ${this.formatCurrency(totals.recorded_shares)}\nHisa zinazosubiri: ${this.formatCurrency(totals.pending_shares)}\nThamani iliyothibitishwa: ${this.formatCurrency(totals.recorded_total)} TZS\n\n${records.length ? records.map((entry) => `• ${this.formatCurrency(entry.shares)} hisa · ${this.formatCurrency(entry.total)} TZS · ${this.statusLabel(entry.status, true)}`).join("\n") : "Hakuna rekodi za hisa."}`
-        : `📊 *Your shares*\nRecorded shares: ${this.formatCurrency(totals.recorded_shares)}\nPending shares: ${this.formatCurrency(totals.pending_shares)}\nRecorded value: ${this.formatCurrency(totals.recorded_total)} TZS\n\n${records.length ? records.map((entry) => `• ${this.formatCurrency(entry.shares)} shares · ${this.formatCurrency(entry.total)} TZS · ${this.statusLabel(entry.status, false)}`).join("\n") : "No share records."}`;
+        ? `📊 *Hisa zako*\nHisa zilizothibitishwa: ${this.formatCurrency(totals.recorded_shares)}\nHisa zinazosubiri: ${this.formatCurrency(totals.pending_shares)}\nThamani iliyothibitishwa: ${this.formatCurrency(totals.recorded_total)} ${currency}\n\n${records.length ? records.map((entry) => `• ${this.dateLabel(entry.createdAt)} · ${this.formatCurrency(entry.shares)} hisa · ${this.formatCurrency(entry.total)} ${currency} · ${this.statusLabel(entry.status, true)}`).join("\n") : "Hakuna rekodi za hisa."}`
+        : `📊 *Your shares*\nRecorded shares: ${this.formatCurrency(totals.recorded_shares)}\nPending shares: ${this.formatCurrency(totals.pending_shares)}\nRecorded value: ${this.formatCurrency(totals.recorded_total)} ${currency}\n\n${records.length ? records.map((entry) => `• ${this.dateLabel(entry.createdAt)} · ${this.formatCurrency(entry.shares)} shares · ${this.formatCurrency(entry.total)} ${currency} · ${this.statusLabel(entry.status, false)}`).join("\n") : "No share records."}`;
     }
     if (action === "loans") {
       const loans = Array.isArray(data.records)
         ? data.records as Array<Record<string, unknown>>
         : [];
       return `${sw ? "📄 *Mikopo yako*" : "📄 *Your loans*"}\n${loans.length
-        ? loans.map((loan) => `• ${this.formatCurrency(loan.amount)} TZS · ${this.statusLabel(loan.status, sw)}${loan.remaining_balance !== null && loan.remaining_balance !== undefined ? ` · ${sw ? "Salio" : "Balance"} ${this.formatCurrency(loan.remaining_balance)} TZS` : ""}`).join("\n")
+        ? loans.map((loan) => `• ${this.dateLabel(loan.createdAt)} · ${this.formatCurrency(loan.amount)} ${currency} · ${this.statusLabel(loan.status, sw)}${loan.remaining_balance !== null && loan.remaining_balance !== undefined ? ` · ${sw ? "Salio" : "Balance"} ${this.formatCurrency(loan.remaining_balance)} ${currency}` : ""}`).join("\n")
         : (sw ? "Hakuna maombi ya mkopo." : "No loan applications.")}`;
     }
     const repayments = Array.isArray(data.records)
       ? data.records as Array<Record<string, unknown>>
       : [];
     return `${sw ? "🧾 *Marejesho yako*" : "🧾 *Your repayments*"}\n${repayments.length
-      ? repayments.map((repayment) => `• ${this.formatCurrency(repayment.amount)} TZS · ${this.statusLabel(repayment.status, sw)}`).join("\n")
+      ? repayments.map((repayment) => `• ${this.dateLabel(repayment.createdAt)} · ${this.formatCurrency(repayment.amount)} ${currency} · ${this.statusLabel(repayment.status, sw)}`).join("\n")
       : (sw ? "Hakuna marejesho yaliyorekodiwa." : "No repayments have been recorded.")}`;
   }
 
@@ -1975,6 +2181,7 @@ export class CustomerSupportBot {
       "guest_menu",
       "member_menu",
       "group_menu",
+      "selecting_group",
       "account_menu",
       "contributions_menu",
       "loans_menu",
@@ -2079,9 +2286,21 @@ export class CustomerSupportBot {
     return commands[action];
   }
 
+  private currencyFor(data: Record<string, unknown>): string {
+    const value = data.currency;
+    return typeof value === "string" && value.trim()
+      ? value.trim().slice(0, 10)
+      : "TZS";
+  }
+
+  private dateLabel(value: unknown): string {
+    if (typeof value !== "string" || !value.trim()) return "—";
+    return value.trim().slice(0, 10);
+  }
+
   private formatCurrency(value: unknown): string {
     const amount = Number(value);
-    if (!Number.isFinite(amount)) return "0";
+    if (!Number.isFinite(amount)) return "—";
     return new Intl.NumberFormat("sw-TZ", { maximumFractionDigits: 2 }).format(amount);
   }
 
@@ -2096,10 +2315,18 @@ export class CustomerSupportBot {
       rejected: ["Imekataliwa", "Rejected"],
       awaiting_disbursement: ["Inasubiri kutolewa", "Awaiting disbursement"],
       active: ["Inaendelea", "Active"],
+      suspended: ["Imesitishwa", "Suspended"],
+      deletion_pending: ["Inafutwa", "Pending deletion"],
+      unverified: ["Haijathibitishwa", "Unverified"],
+      pending_review: ["Inakaguliwa", "Pending review"],
+      more_information_required: ["Inahitaji taarifa zaidi", "More information required"],
+      verified: ["Imethibitishwa", "Verified"],
+      left: ["Ameondoka", "Left"],
       partially_repaid: ["Imelipwa kwa sehemu", "Partially repaid"],
       overdue: ["Imechelewa", "Overdue"],
       settled: ["Imelipwa yote", "Settled"],
       written_off: ["Imeondolewa kwenye hesabu", "Written off"],
+      posted: ["Imetumwa kwenye daftari", "Posted"],
     };
     const label = typeof value === "string" ? labels[value] : undefined;
     return label ? label[sw ? 0 : 1] : (sw ? "Taarifa" : "Status");
@@ -2121,6 +2348,8 @@ export class CustomerSupportBot {
       member: ["Mwanachama", "Member"],
       group_leader: ["Mwenyekiti", "Group leader"],
       treasurer: ["Mweka hazina", "Treasurer"],
+      group_secretary: ["Katibu wa kikundi", "Group secretary"],
+      committee_member: ["Mwanakamati", "Committee member"],
     };
     const label = labels[value];
     return label ? label[sw ? 0 : 1] : (sw ? "Mwanachama" : "Member");
