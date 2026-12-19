@@ -223,13 +223,7 @@ export class CustomerSupportBot {
 
     if (!state) {
       if (!conversations) {
-        await this.sender.sendText(
-          message.remoteJid,
-          buildSupportReply(
-            text,
-            isEnglish(text) ? "en" : "sw"
-          )
-        );
+        await this.sendLanguagePicker(message.remoteJid);
         return;
       }
       let startedState: SupportConversationState;
@@ -238,24 +232,11 @@ export class CustomerSupportBot {
       } catch (error) {
         if (!(error instanceof SelfServiceError)) throw error;
         this.options.onServiceError?.(error.code, error.status);
-        state = this.emptyState(null);
-        await conversations.save(message.remoteJid, state);
-        await this.sender.sendText(
-          message.remoteJid,
-          "⚠️ Member services are temporarily unavailable. Try again later; public help remains available with MENU."
-        );
-        return;
+        startedState = this.emptyState(null);
       }
       state = startedState;
       await conversations.save(message.remoteJid, startedState);
-      if (this.isExplicitMenuRequest(text)) {
-        startedState.language = isEnglish(text) ? "en" : "sw";
-        await this.saveAndReply(message.remoteJid, startedState, () =>
-          this.sendEntryMenu(message.remoteJid, startedState)
-        );
-        return;
-      }
-      const initialLanguage = this.languageChoice(text, true);
+      const initialLanguage = this.languageChoice(text, false);
       if (initialLanguage) {
         startedState.language = initialLanguage;
         await this.saveAndReply(message.remoteJid, startedState, () =>
@@ -402,6 +383,7 @@ export class CustomerSupportBot {
     }
 
     if (text === "SET_ACCESS_PIN") {
+      if (!(await this.ensureActiveMember(message.remoteJid, state))) return;
       state.pendingAction = null;
       state.screen = "member_menu";
       await this.options.conversations?.save(message.remoteJid, state);
@@ -416,6 +398,7 @@ export class CustomerSupportBot {
     }
 
     if (text === "START_PIN") {
+      if (!(await this.ensureActiveMember(message.remoteJid, state))) return;
       state.pendingAction = null;
       await this.promptForPin(message.remoteJid, state);
       return;
@@ -437,6 +420,7 @@ export class CustomerSupportBot {
     }
 
     if (text === "SWITCH_GROUP" || text === "GROUP_SELECT") {
+      if (!(await this.ensureActiveMember(message.remoteJid, state))) return;
       await this.openGroupPicker(message.remoteJid, state);
       return;
     }
@@ -460,7 +444,7 @@ export class CustomerSupportBot {
       await this.handleRegistrationRedirect(message.remoteJid, state);
       return;
     }
-    if (text === "SUPPORT_START" || text === "GUEST_CONTACT") {
+    if (text === "SUPPORT_START") {
       await this.sendSupportTopics(message.remoteJid, state);
       return;
     }
@@ -481,12 +465,11 @@ export class CustomerSupportBot {
       return;
     }
 
-    const faqText = this.faqChoice(text);
     if (state.registered === true && !this.isActiveMember(state)) {
       await this.sendMemberStatus(message.remoteJid, state);
       return;
     }
-    await this.sender.sendText(message.remoteJid, buildSupportReply(faqText, this.language(state)));
+    await this.sendUnrecognizedReply(message.remoteJid, state);
   }
 
   private async startConversation(remoteJid: string): Promise<SupportConversationState> {
@@ -749,6 +732,10 @@ export class CustomerSupportBot {
     remoteJid: string,
     state: SupportConversationState
   ): Promise<void> {
+    if (state.screen === "group_menu" && (!this.validGrant(state) || !state.selectedGroupId)) {
+      await this.openGroupMenu(remoteJid, state);
+      return;
+    }
     const sw = this.language(state) === "sw";
     const menus: Partial<Record<SupportConversationState["screen"], {
       title: string;
@@ -913,6 +900,7 @@ export class CustomerSupportBot {
       "GUEST_HOW",
       "GUEST_BENEFITS",
       "GUEST_JOIN",
+      "GUEST_CONTACT",
       "GUEST_HELP",
     ].includes(command);
   }
@@ -964,6 +952,7 @@ export class CustomerSupportBot {
     command: string,
     state: SupportConversationState
   ): Promise<void> {
+    if (!(await this.ensureActiveMember(remoteJid, state))) return;
     const screen = this.navigationScreen(command);
     if (!screen) {
       await this.sendMemberMenu(remoteJid, state);
@@ -1506,7 +1495,7 @@ export class CustomerSupportBot {
     text: string,
     state: SupportConversationState
   ): Promise<void> {
-    if (/^(ghairi|cancel|menu)$/i.test(text)) {
+    if (/^(ghairi|cancel|menu|back|nyuma)$/i.test(text)) {
       state.screen = "member_menu";
       state.pendingAction = null;
       await this.saveAndReply(remoteJid, state, () =>
@@ -1576,6 +1565,7 @@ export class CustomerSupportBot {
     command: string,
     state: SupportConversationState
   ): Promise<void> {
+    if (!(await this.ensureActiveMember(remoteJid, state))) return;
     const action = this.memberAction(command);
     if (!action) {
       await this.sendMemberMenu(remoteJid, state);
@@ -2147,10 +2137,6 @@ export class CustomerSupportBot {
     return text === "LANGUAGE" || /^(lugha|language)$/i.test(text);
   }
 
-  private isExplicitMenuRequest(text: string): boolean {
-    return /^(menu|start|main_menu)[!.?]*$/i.test(text);
-  }
-
   private languageChoice(
     text: string,
     allowTextSelection = false
@@ -2209,15 +2195,85 @@ export class CustomerSupportBot {
     return state.registered === true && state.accountStatus === "active";
   }
 
-  private faqChoice(text: string): string {
-    const choices: Record<string, string> = {
-      FAQ_CONTRIBUTIONS: "1",
-      FAQ_SHARES: "2",
-      FAQ_LOANS: "3",
-      FAQ_ACCOUNT: "4",
-      FAQ_GROUP: "5",
-    };
-    return choices[text] ?? text;
+  private async ensureActiveMember(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<boolean> {
+    if (this.isActiveMember(state)) return true;
+    if (state.registered === true) {
+      await this.sendMemberStatus(remoteJid, state);
+    } else if (state.registered === false) {
+      await this.handleRegistrationRedirect(remoteJid, state);
+    } else {
+      await this.sendTemporaryError(remoteJid, state);
+    }
+    return false;
+  }
+
+  private async sendUnrecognizedReply(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    await this.sender.sendText(
+      remoteJid,
+      this.language(state) === "sw"
+        ? "⚠️ Sijaelewa chaguo hilo. Nimeonyesha menyu iliyopo tena."
+        : "⚠️ I didn’t recognise that choice. Here is the current menu again."
+    );
+    await this.sendCurrentMenu(remoteJid, state);
+  }
+
+  private async sendCurrentMenu(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    switch (state.screen) {
+      case "language":
+        await this.sendLanguagePicker(remoteJid);
+        return;
+      case "guest_menu":
+      case "guest_page":
+        await this.sendGuestMenu(remoteJid, state);
+        return;
+      case "account_restricted":
+        await this.sendMemberStatus(remoteJid, state);
+        return;
+      case "awaiting_pin":
+        await this.promptForPin(remoteJid, state);
+        return;
+      case "member_menu":
+        await this.sendMemberMenu(remoteJid, state);
+        return;
+      case "group_menu":
+      case "selecting_group":
+        await this.openGroupMenu(remoteJid, state);
+        return;
+      case "support_topics":
+        await this.sendSupportTopics(remoteJid, state);
+        return;
+      case "awaiting_support_description":
+      case "awaiting_support_confirmation":
+        await this.sender.sendText(
+          remoteJid,
+          this.language(state) === "sw"
+            ? "Tuma maelezo ya tatizo au SUPPORT_CONFIRM. GHAIRI kusitisha."
+            : "Send the issue description or SUPPORT_CONFIRM. CANCEL to stop."
+        );
+        return;
+      case "awaiting_date_filter":
+        await this.sender.sendText(
+          remoteJid,
+          this.language(state) === "sw"
+            ? "📅 Tuma YYYY-MM-DD,YYYY-MM-DD. CLEAR_FILTER kuondoa kichujio au BACK kurudi."
+            : "📅 Send YYYY-MM-DD,YYYY-MM-DD. CLEAR_FILTER to clear or BACK to return."
+        );
+        return;
+      case "data_view":
+        await this.rerunCurrentAction(remoteJid, state);
+        return;
+      default:
+        await this.sendEntryMenu(remoteJid, state);
+    }
   }
 
   private async sendTemporaryError(

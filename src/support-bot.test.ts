@@ -98,7 +98,7 @@ test("only handles direct customer chats and replies to an inbound message once"
   assert.equal(await bot.handle(message), "duplicate");
   assert.equal(sent.length, 1);
   assert.equal(sent[0].jid, message.remoteJid);
-  assert.match(sent[0].text, /Karibu VICOBA Kidigitali/);
+  assert.match(sent[0].text, /Chagua lugha|Choose language/);
 });
 
 test("allows a failed customer reply to be retried", async () => {
@@ -171,7 +171,7 @@ test("sends a text menu when WhatsApp rejects the interactive menu", async () =>
   assert.match(sentTexts[0], /About the platform/);
 });
 
-test("opens the menu for a first-message MENU and routes numbered text choices", async () => {
+test("asks for language on first contact and routes numbered text choices", async () => {
   const states = new Map<string, SupportConversationState>();
   const conversations: SupportConversationStore = {
     async get(jid) {
@@ -202,21 +202,30 @@ test("opens the menu for a first-message MENU and routes numbered text choices",
   const jid = "255712345678@s.whatsapp.net";
 
   assert.equal(await bot.handle({
-    id: "first-menu",
+    id: "first-message-menu",
     remoteJid: jid,
     fromMe: false,
     text: "MENU",
   }), "replied");
-  assert.match(sentTexts[0], /1\. Kuhusu mfumo/);
-  assert.equal(states.get(jid)?.screen, "guest_menu");
+  assert.match(sentTexts[0], /1\. Kiswahili/);
+  assert.equal(states.get(jid)?.screen, "language");
 
   assert.equal(await bot.handle({
-    id: "first-menu-choice",
+    id: "first-language-choice",
     remoteJid: jid,
     fromMe: false,
     text: "1",
   }), "replied");
-  assert.match(sentTexts[1], /Kuhusu VICOBA Kidigitali/);
+  assert.match(sentTexts[1], /1\. Kuhusu mfumo/);
+  assert.equal(states.get(jid)?.screen, "guest_menu");
+
+  assert.equal(await bot.handle({
+    id: "guest-topic-choice",
+    remoteJid: jid,
+    fromMe: false,
+    text: "1",
+  }), "replied");
+  assert.match(sentTexts[2], /Kuhusu VICOBA Kidigitali/);
 
   const languageJid = "255712345679@s.whatsapp.net";
   assert.equal(await bot.handle({
@@ -225,14 +234,14 @@ test("opens the menu for a first-message MENU and routes numbered text choices",
     fromMe: false,
     text: "hello",
   }), "replied");
-  assert.match(sentTexts[2], /1\. Kiswahili/);
+  assert.match(sentTexts[3], /1\. Kiswahili/);
   assert.equal(await bot.handle({
     id: "language-number-choice",
     remoteJid: languageJid,
     fromMe: false,
     text: "2",
   }), "replied");
-  assert.match(sentTexts[3], /1\. About the platform/);
+  assert.match(sentTexts[4], /1\. About the platform/);
 });
 
 test("requires a WhatsApp PIN before requesting and returning member data", async () => {
@@ -405,6 +414,7 @@ test("requires a WhatsApp PIN before requesting and returning member data", asyn
 type HarnessConfig = {
   jid?: string;
   identity?: MemberIdentity;
+  identifyError?: SelfServiceError;
   verifyGrant?: WhatsAppGrant;
   verifyError?: SelfServiceError;
   groups?: SupportGroup[];
@@ -436,6 +446,7 @@ function createHarness(config: HarnessConfig = {}) {
 
   const service: WhatsAppSelfServiceApi = {
     async identify() {
+      if (config.identifyError) throw config.identifyError;
       return structuredClone(config.identity ?? { registered: false });
     },
     async verifyPin(_phone, pin) {
@@ -597,6 +608,7 @@ test("greets an identified member, persists language across a restart, and restr
     },
   });
   await inactive.send("MENU");
+  await inactive.send("LANGUAGE_SW");
   assert.equal(inactive.state()?.screen, "account_restricted");
   assert.match(inactive.allText(), /imesitishwa|suspended/i);
   assert.doesNotMatch(inactive.allText(), /Member services/);
@@ -740,8 +752,8 @@ test("formats authoritative record dates and currency and reports service failur
 test("handles invalid menu choices and ignores sent/OTP messages without changing context", async () => {
   const harness = createHarness();
   await harness.send("MENU");
-  assert.equal(harness.state()?.screen, "guest_menu");
   await harness.send("LANGUAGE_EN");
+  assert.equal(harness.state()?.screen, "guest_menu");
   assert.equal(harness.state()?.language, "en");
   const beforeInvalid = harness.messageCount();
   await harness.send("99");
@@ -757,7 +769,82 @@ test("handles invalid menu choices and ignores sent/OTP messages without changin
   assert.equal(harness.state()?.screen, "guest_page");
   assert.deepEqual(harness.state()?.menuOptions, []);
   await harness.send("1");
-  assert.equal(harness.state()?.screen, "guest_page");
+  assert.equal(harness.state()?.screen, "guest_menu");
   await harness.send("BACK");
   assert.equal(harness.state()?.screen, "guest_menu");
+});
+
+test("every first inbound message asks the guest to choose a language", async () => {
+  const firstMessages = ["MENU", "START", "hello", "habari", "1", "random question"];
+  for (const [index, text] of firstMessages.entries()) {
+    const harness = createHarness({ jid: `2557123456${String(70 + index)}@s.whatsapp.net` });
+    await harness.send(text);
+    const picker = harness.lastInteractive();
+    assert.ok(picker && "replyButtons" in picker, `expected a language picker for ${text}`);
+    assert.match(harness.allText(), /Chagua lugha|Choose language/);
+    assert.equal(harness.state()?.screen, "language");
+  }
+});
+
+test("keeps the language picker when the backend lookup fails", async () => {
+  const harness = createHarness({
+    identifyError: new SelfServiceError("BACKEND_UNAVAILABLE", 503),
+  });
+  await harness.send("hello");
+  assert.match(harness.allText(), /Chagua lugha|Choose language/);
+  assert.equal(harness.state()?.screen, "language");
+});
+
+test("unrecognised text returns the current menu instead of static FAQ text", async () => {
+  const harness = createHarness({ identity: activeMember });
+  await harness.send("LANGUAGE_EN");
+  await harness.send("random question");
+  assert.match(harness.allText(), /recognise that choice/i);
+  const menu = harness.lastInteractive();
+  assert.ok(menu && "list" in menu);
+  assert.equal(menu.list.title, "Member services");
+  assert.equal(harness.state()?.screen, "member_menu");
+});
+
+test("does not show group data rows before PIN verification and group selection", async () => {
+  const harness = createHarness({
+    identity: activeMember,
+    groups: [groupA, groupB],
+  });
+  await harness.send("LANGUAGE_EN");
+  harness.saveState({
+    ...harness.state()!,
+    screen: "group_menu",
+    selectedGroupId: null,
+    selectedGroupName: null,
+    accessToken: null,
+    tokenExpiresAt: null,
+    menuOptions: [{ id: "DATA_GROUP_OVERVIEW", title: "Group overview" }],
+  });
+  await harness.send("99");
+  assert.match(harness.allText(), /Verify your PIN/i);
+  assert.doesNotMatch(harness.allText(), /Group overview/i);
+  assert.equal(harness.state()?.screen, "awaiting_pin");
+  assert.equal(harness.memberDataCalls.length, 0);
+});
+
+test("guest member commands redirect to official registration instead of prompting for a PIN", async () => {
+  const harness = createHarness();
+  await harness.send("LANGUAGE_EN");
+  await harness.send("DATA_PROFILE");
+  assert.match(harness.allText(), /Registration is completed in the official/i);
+  assert.doesNotMatch(harness.allText(), /Verify your PIN/i);
+  assert.equal(harness.memberDataCalls.length, 0);
+  assert.equal(harness.pinCalls.length, 0);
+});
+
+test("BACK exits the PIN prompt without treating it as a PIN attempt", async () => {
+  const harness = createHarness({ identity: activeMember });
+  await harness.send("LANGUAGE_EN");
+  await harness.send("START_PIN");
+  assert.equal(harness.state()?.screen, "awaiting_pin");
+  await harness.send("BACK");
+  assert.equal(harness.state()?.screen, "member_menu");
+  assert.equal(harness.pinCalls.length, 0);
+  assert.match(harness.allText(), /Member services/i);
 });
