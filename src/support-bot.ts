@@ -779,7 +779,6 @@ export class CustomerSupportBot {
       title: row.title.slice(0, 24),
       ...(row.description ? { description: row.description.slice(0, 72) } : {}),
     }));
-    const sections = this.listSections(normalizedRows, sw);
     state.menuOptions = normalizedRows.map(({ id, title: rowTitle }) => ({
       id,
       title: rowTitle,
@@ -788,46 +787,17 @@ export class CustomerSupportBot {
     await this.sendInteractive(
       remoteJid,
       {
-        interactive: {
+        replyButtons: {
           body: `*${title}*\n${body}`,
           footer,
-          nativeFlow: {
-            buttons: [{
-              type: "single_select",
-              title: sw ? "Fungua menyu" : "Open menu",
-              sections,
-            }],
-          },
+          buttons: normalizedRows.map(({ id, title: buttonText }) => ({
+            id,
+            text: buttonText,
+          })),
         },
       },
       `${title}\n${body}\n${normalizedRows.map((row, index) => `${index + 1}. ${row.title}`).join("\n")}\n${footer}`
     );
-  }
-
-  private listSections(
-    rows: Array<{ id: string; title: string; description?: string }>,
-    sw: boolean
-  ): Array<{
-    title?: string;
-    rows: Array<{ id: string; title: string; description?: string }>;
-  }> {
-    if (!rows.length) return [];
-    if (rows.length <= 10) {
-      return [{ title: sw ? "Machaguo" : "Options", rows }];
-    }
-    const sections: Array<{
-      title?: string;
-      rows: Array<{ id: string; title: string; description?: string }>;
-    }> = [];
-    for (let index = 0; index < rows.length; index += 10) {
-      const start = index + 1;
-      const end = Math.min(index + 10, rows.length);
-      sections.push({
-        title: `${sw ? "Machaguo" : "Options"} ${start}–${end}`,
-        rows: rows.slice(index, index + 10),
-      });
-    }
-    return sections;
   }
 
   private async sendPage(
@@ -1863,23 +1833,19 @@ export class CustomerSupportBot {
     const groupRows = visibleGroups.map((group) => ({
       id: group.id,
       title: group.name.slice(0, 24),
-      description: this.roleLabel(group.role, sw),
     }));
     await this.sendInteractive(
       remoteJid,
       {
-        interactive: {
+        replyButtons: {
           body: `*${title}*\n${sw
             ? `Taarifa zitaombwa kwa kikundi hiki pekee. Ukurasa ${page}. Tuma BACK kurudi.`
             : `Data will be requested only for the selected group. Page ${page}. Send BACK to return.`}`,
           footer: sw ? "Tuma BACK kurudi kwenye menyu." : "Send BACK to return to the menu.",
-          nativeFlow: {
-            buttons: [{
-              type: "single_select",
-              title: sw ? "Chagua kikundi" : "Choose group",
-              sections: this.listSections(groupRows, sw),
-            }],
-          },
+          buttons: groupRows.map(({ id, title: buttonText }) => ({
+            id,
+            text: buttonText,
+          })),
         },
       },
       `${title}:\n${visibleGroups.map((group, index) => `${index + 1}. ${group.name}`).join("\n")}`

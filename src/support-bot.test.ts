@@ -30,6 +30,17 @@ import {
 type SentEntry = { jid: string; text?: string; interactive?: SupportInteractiveMessage };
 
 function listInfo(interactive: SupportInteractiveMessage | undefined) {
+  if (interactive && "replyButtons" in interactive) {
+    return {
+      body: interactive.replyButtons.body,
+      rows: interactive.replyButtons.buttons.map((button) => ({
+        id: button.id,
+        title: button.text,
+      })),
+      button: { title: "Quick replies" },
+      message: interactive,
+    };
+  }
   if (interactive && "interactive" in interactive) {
     const button = interactive.interactive.nativeFlow.buttons[0];
     if (button?.type === "single_select") {
@@ -127,6 +138,32 @@ test("extracts language choices from WhatsApp native-flow replies", () => {
       id
     );
   }
+  assert.equal(
+    extractSupportMessageText({
+      templateButtonReplyMessage: {
+        selectedDisplayText: "Savings Group",
+        selectedId: "group-savings",
+      },
+    }),
+    "group-savings"
+  );
+});
+
+test("sends list options as supported native quick replies", async () => {
+  const harness = createHarness({ identity: activeMember });
+  await harness.send("hello");
+  await harness.send("LANGUAGE_EN");
+
+  const menu = listInfo(harness.lastInteractive());
+  assert.ok(menu);
+  assert.ok("replyButtons" in menu.message);
+  assert.ok(menu.rows.length > 0 && menu.rows.length <= 10);
+
+  const generated = await generateWAMessageContent(menu.message, {});
+  const nativeFlowButtons = generated.interactiveMessage?.nativeFlowMessage?.buttons;
+  assert.equal(nativeFlowButtons?.length, menu.rows.length);
+  assert.ok(nativeFlowButtons?.every((button) => button.name === "quick_reply"));
+  assert.ok(getBizNodeForMessage(generated));
 });
 
 test("only handles direct customer chats and replies to an inbound message once", async () => {
@@ -423,11 +460,21 @@ test("requires a WhatsApp PIN before requesting and returning member data", asyn
   const firstGroupPage = findList(messages, "Chagua kikundi");
   assert.ok(firstGroupPage, "Expected the first group page list.");
   assert.equal(firstGroupPage.rows.length, 10);
+  assert.ok("replyButtons" in firstGroupPage.message);
+  const generatedGroupPage = await generateWAMessageContent(firstGroupPage.message, {});
+  const groupButtons = generatedGroupPage.interactiveMessage?.nativeFlowMessage?.buttons;
+  assert.equal(groupButtons?.length, 10);
+  assert.ok(groupButtons?.every((button) => button.name === "quick_reply"));
   await send("GROUPS_NEXT_PAGE");
   const finalGroupPage = findList(messages, "Chagua kikundi");
   assert.ok(finalGroupPage, "Expected the final group page list.");
   assert.equal(finalGroupPage.rows.length, 1);
-  await send(groups[10].id);
+  await send(nativeReply({
+    templateButtonReplyMessage: {
+      selectedDisplayText: groups[10].name,
+      selectedId: groups[10].id,
+    },
+  }).text!);
   const selectedGroupMenu = lastList(messages);
   assert.ok(selectedGroupMenu, "Expected the selected group menu.");
   assert.match(selectedGroupMenu.body, /Vikundi vyangu/);
