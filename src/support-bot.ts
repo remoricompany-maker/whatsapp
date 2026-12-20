@@ -754,12 +754,7 @@ export class CustomerSupportBot {
       { id: "MEMBER_HELP", title: sw ? "Msaada" : "Help" },
       { id: "LOGOUT", title: sw ? "Toka kwenye akaunti" : "Log out" },
     ];
-    if (state.hasAccessPin === false) {
-      rows.unshift({
-        id: "SET_ACCESS_PIN",
-        title: sw ? "Weka PIN kwenye app" : "Set WhatsApp PIN",
-      });
-    } else if (!this.validGrant(state)) {
+    if (!this.validGrant(state)) {
       rows.unshift({
         id: "START_PIN",
         title: sw ? "Thibitisha PIN" : "Verify WhatsApp PIN",
@@ -1692,15 +1687,7 @@ export class CustomerSupportBot {
       );
       return;
     }
-    if (!state.hasAccessPin) {
-      // Don't block on a possibly stale identify flag; backend verifies the PIN.
-      await this.sender.sendText(
-        remoteJid,
-        this.language(state) === "sw"
-          ? "⚠ Mfumo haujaona PIN ya WhatsApp kwenye akaunti hii kwa sasa. Kama tayari umeiweka, tuma PIN yako ya tarakimu 4 sasa. Kama bado, weka PIN kwenye programu (Mipangilio → Usalama → PIN ya huduma ya WhatsApp) au wasiliana na msaada: 0740430220 (Vikoba Manager)."
-          : "⚠ A WhatsApp PIN was not detected for this account right now. If you already set it, send your 4-digit PIN now. If not, set it in the app (Settings → Security → WhatsApp service PIN) or contact support: 0740430220 (Vikoba Manager)."
-      );
-    }
+    // Ask for PIN directly; backend verifies. Avoid false "PIN not set" warnings.
     state.screen = "awaiting_pin";
     state.accessToken = null;
     state.tokenExpiresAt = null;
