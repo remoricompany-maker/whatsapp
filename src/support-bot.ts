@@ -1717,12 +1717,13 @@ export class CustomerSupportBot {
       );
       return;
     }
-    if (!/^\d{4}$/.test(text)) {
+    const pin = text.replace(/\s+/g, "");
+    if (!/^\d{4}$/.test(pin)) {
       await this.sender.sendText(
         remoteJid,
         this.language(state) === "sw"
-          ? "⚠️ Ingiza PIN ya WhatsApp ya tarakimu 4 pekee. Nenosiri na OTP havihitajiki hapa."
-          : "⚠️ Enter only the 4-digit WhatsApp PIN. Your password and OTP are never needed here."
+          ? "Ingiza PIN ya WhatsApp ya tarakimu 4 pekee (mfano: 1234). Usitume nenosiri au OTP."
+          : "Enter only your 4-digit WhatsApp PIN (example: 1234). Do not send your password or OTP."
       );
       return;
     }
@@ -1731,7 +1732,7 @@ export class CustomerSupportBot {
       throw new SelfServiceError("BACKEND_UNAVAILABLE", 0);
     }
     try {
-      const grant = await this.options.selfService.verifyPin(phone, text);
+      const grant = await this.options.selfService.verifyPin(phone, pin);
       state.accessToken = grant.accessToken;
       state.tokenExpiresAt = grant.expiresAt;
       const pendingAction = state.pendingAction;
