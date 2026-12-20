@@ -359,16 +359,17 @@ export class CustomerSupportBot {
       return;
     }
 
+    if (state.screen === "awaiting_login_phone") {
+      await this.handleLoginPhone(message.remoteJid, text, state);
+      return;
+    }
     if (state.screen === "awaiting_pin") {
       await this.handlePin(message.remoteJid, text, state);
       return;
     }
-    if (text === "GROUPS_NEXT_PAGE" || text === "GROUPS_PREVIOUS_PAGE") {
-      await this.changeGroupPage(
-        message.remoteJid,
-        state,
-        text === "GROUPS_NEXT_PAGE" ? 1 : -1
-      );
+    if (text === "GROUPS_NEXT_PAGE" || text === "GROUPS_PREVIOUS_PAGE" || /^(n|next|p|prev|previous)$/i.test(text) && state.screen === "selecting_group") {
+      const dir = (text === "GROUPS_NEXT_PAGE" || /^(n|next)$/i.test(text)) ? 1 : -1;
+      await this.changeGroupPage(message.remoteJid, state, dir as 1 | -1);
       return;
     }
     if (
@@ -439,8 +440,9 @@ export class CustomerSupportBot {
       return;
     }
 
-    if (text === "NEXT_PAGE" || text === "PREVIOUS_PAGE") {
-      await this.changePage(message.remoteJid, state, text === "NEXT_PAGE" ? 1 : -1);
+    if (text === "NEXT_PAGE" || text === "PREVIOUS_PAGE" || ((/^(n|next|p|prev|previous)$/i.test(text)) && state.screen === "data_view")) {
+      const dir = (text === "NEXT_PAGE" || /^(n|next)$/i.test(text)) ? 1 : -1;
+      await this.changePage(message.remoteJid, state, dir as 1 | -1);
       return;
     }
     if (text === "FILTER_DATES") {
@@ -612,24 +614,23 @@ export class CustomerSupportBot {
       notificationFilter: "all",
       supportCategory: null,
       supportDraft: null,
+      loginPhone: null,
     };
   }
 
   private async sendLanguagePicker(remoteJid: string): Promise<void> {
-    await this.sendInteractive(
-      remoteJid,
-      {
-        replyButtons: {
-          body: "👋 Karibu VICOBA Kidigitali / Welcome!\nChagua lugha / Choose a language:",
-          footer: "🔒 Never share your password or OTP.",
-          buttons: [
-            { id: "LANGUAGE_SW", text: "Kiswahili" },
-            { id: "LANGUAGE_EN", text: "English" },
-          ],
-        },
-      },
-      "Chagua lugha / Choose language:\n1. Kiswahili (reply 1 or Kiswahili)\n2. English (reply 2 or English)"
-    );
+    const message = [
+      "✧ *VICOBA KIDIGITALI*",
+      "",
+      "Karibu / Welcome",
+      "",
+      "Chagua lugha / Choose language:",
+      "◇ 1. Kiswahili",
+      "◇ 2. English",
+      "",
+      "Jibu kwa 1 au 2 / Reply with 1 or 2.",
+    ].join("\n");
+    await this.sender.sendText(remoteJid, message);
   }
 
   private async sendEntryMenu(
@@ -655,7 +656,7 @@ export class CustomerSupportBot {
     const status = state.accountStatus ?? "pending_verification";
     const detail = status === "pending_verification"
       ? (sw
-          ? "Akaunti yako bado inasubiri uthibitishaji. Kamilisha hatua za uthibitishaji kwenye programu rasmi kabla ya kutumia huduma za mwanachama."
+          ? "Akaunti yako bado inasubiri uthibitishaji. Kamilisha uthibitishaji kwenye programu rasmi kabla ya kutumia huduma za mwanachama."
           : "Your account is still awaiting verification. Complete verification in the official app before using member services.")
       : status === "suspended"
         ? (sw
@@ -669,28 +670,30 @@ export class CustomerSupportBot {
               ? "Akaunti yako haiko tayari kutumia huduma za mwanachama kwa sasa."
               : "Your account is not ready for member services right now.");
     const name = state.memberName?.trim();
-    const body = `${sw ? "👋" : "👋"} ${sw ? "Habari" : "Hello"}${name ? `, ${name}` : ""}\n${detail}\n\n${sw ? "Hakuna taarifa binafsi zilizooneshwa." : "No private information was shown."}`;
     state.screen = "account_restricted";
     state.pendingAction = null;
     state.currentAction = null;
-    state.menuOptions = [];
-    await this.saveAndReply(remoteJid, state, () =>
-      this.sendInteractive(
-        remoteJid,
-        {
-          replyButtons: {
-            body,
-            footer: sw ? "Usitume PIN, OTP wala nenosiri." : "Never send your PIN, OTP, or password.",
-            buttons: [
-              { id: "SUPPORT_START", text: sw ? "Omba msaada" : "Get help" },
-              { id: "BACK", text: sw ? "Nyuma" : "Back" },
-              { id: "MAIN_MENU", text: sw ? "Menyu kuu" : "Main menu" },
-            ],
-          },
-        },
-        `${body}\n${sw ? "Tuma SUPPORT_START kuomba msaada, BACK kurudi, au MENU kwa menyu kuu." : "Send SUPPORT_START for help, BACK to return, or MENU for the main menu."}`
-      )
-    );
+    state.menuOptions = [
+      { id: "SUPPORT_START", title: sw ? "Omba msaada" : "Get help" },
+      { id: "BACK", title: sw ? "Rudi nyuma" : "Go back" },
+      { id: "MAIN_MENU", title: sw ? "Menyu kuu" : "Main menu" },
+    ];
+    await this.options.conversations?.save(remoteJid, state);
+    const body = [
+      `? *${sw ? "HALI YA AKAUNTI" : "ACCOUNT STATUS"}*`,
+      "",
+      `${sw ? "Habari" : "Hello"}${name ? `, ${name}` : ""}.`,
+      detail,
+      "",
+      sw ? "Hakuna taarifa binafsi zilizooneshwa." : "No private information was shown.",
+      "",
+      "? 1. " + (sw ? "Omba msaada" : "Get help"),
+      "? 2. " + (sw ? "Rudi nyuma" : "Go back"),
+      "? 3. " + (sw ? "Menyu kuu" : "Main menu"),
+      "",
+      sw ? "Jibu kwa namba. Usitume PIN, OTP wala nenosiri." : "Reply with a number. Do not send your PIN, OTP, or password.",
+    ].join("\n");
+    await this.sender.sendText(remoteJid, body);
   }
 
   private async sendGuestMenu(
@@ -699,23 +702,25 @@ export class CustomerSupportBot {
   ): Promise<void> {
     const sw = this.language(state) === "sw";
     state.screen = "guest_menu";
+    state.loginPhone = null;
     await this.sendListMenu(
       remoteJid,
       state,
-      sw ? "Huduma za mteja" : "Customer service",
+      sw ? "Huduma za Mteja" : "Customer Service",
       sw
-        ? "Chagua unachohitaji. Usitume PIN, OTP au nenosiri. Tuma MENU kuona menyu kuu."
-        : "Choose what you need. Never send your PIN, OTP, or password. Send MENU for the main menu.",
+        ? "Karibu. Chagua huduma unayohitaji hapa chini. Usitume PIN, OTP au nenosiri."
+        : "Welcome. Choose the service you need below. Do not send your PIN, OTP, or password.",
       [
+        { id: "GUEST_LOGIN", title: sw ? "Ingia kwenye akaunti" : "Log in to account" },
         { id: "GUEST_ABOUT", title: sw ? "Kuhusu mfumo" : "About the platform" },
         { id: "GUEST_SERVICES", title: sw ? "Huduma zetu" : "Our services" },
-        { id: "GUEST_HOW", title: sw ? "Jinsi unavyofanya kazi" : "How it works" },
+        { id: "GUEST_HOW", title: sw ? "Jinsi inavyofanya kazi" : "How it works" },
         { id: "GUEST_BENEFITS", title: sw ? "Faida za mfumo" : "Benefits" },
         { id: "GUEST_JOIN", title: sw ? "Jinsi ya kujiunga" : "How to join" },
         { id: "REGISTER_APP", title: sw ? "Jisajili kwenye app" : "Register in app" },
-        { id: "LANGUAGE", title: sw ? "Badilisha lugha" : "Change language" },
         { id: "GUEST_CONTACT", title: sw ? "Wasiliana nasi" : "Contact us" },
         { id: "GUEST_HELP", title: sw ? "Msaada" : "Help" },
+        { id: "LANGUAGE", title: sw ? "Badilisha lugha" : "Change language" },
       ]
     );
   }
@@ -727,11 +732,12 @@ export class CustomerSupportBot {
     const sw = this.language(state) === "sw";
     const name = state.memberName?.trim();
     const greeting = name
-      ? (sw ? `👋 Karibu tena, ${name}.` : `👋 Welcome back, ${name}.`)
+      ? (sw ? `? Karibu tena, ${name}.` : `? Welcome back, ${name}.`)
       : (sw
-          ? "👋 Karibu kwenye huduma ya mwanachama."
-          : "👋 Welcome to member services.");
+          ? "? Karibu kwenye huduma ya mwanachama."
+          : "? Welcome to member services.");
     state.screen = "member_menu";
+    state.loginPhone = null;
     const rows = [
       { id: "ACCOUNT_MENU", title: sw ? "Akaunti yangu" : "My account" },
       { id: "GROUP_MENU", title: sw ? "Vikundi vyangu" : "My groups" },
@@ -757,8 +763,8 @@ export class CustomerSupportBot {
     await this.sendListMenu(
       remoteJid,
       state,
-      sw ? "Huduma za mwanachama" : "Member services",
-      `${greeting}\n${sw ? "PIN inahitajika kabla ya taarifa binafsi." : "Verify your PIN before viewing private information."}`,
+      sw ? "Huduma za Mwanachama" : "Member Services",
+      `${greeting}\n${sw ? "Chagua huduma. PIN inahitajika kabla ya taarifa binafsi." : "Choose a service. PIN verification is required before private information."}`,
       rows
     );
   }
@@ -772,32 +778,33 @@ export class CustomerSupportBot {
   ): Promise<void> {
     const sw = this.language(state) === "sw";
     const footer = sw
-      ? "Nyuma: BACK · Menyu kuu: MENU · Msaada: HELP"
-      : "Back: BACK · Main menu: MENU · Help: HELP";
+      ? "↩ BACK = rudi | ⌂ MENU = menyu kuu | ✎ HELP = msaada"
+      : "↩ BACK = back | ⌂ MENU = main menu | ✎ HELP = help";
     const normalizedRows = rows.map((row) => ({
       ...row,
-      title: row.title.slice(0, 24),
-      ...(row.description ? { description: row.description.slice(0, 72) } : {}),
+      title: row.title.trim(),
+      ...(row.description ? { description: row.description.trim() } : {}),
     }));
     state.menuOptions = normalizedRows.map(({ id, title: rowTitle }) => ({
       id,
       title: rowTitle,
     }));
     await this.options.conversations?.save(remoteJid, state);
-    await this.sendInteractive(
-      remoteJid,
-      {
-        replyButtons: {
-          body: `*${title}*\n${body}`,
-          footer,
-          buttons: normalizedRows.map(({ id, title: buttonText }) => ({
-            id,
-            text: buttonText,
-          })),
-        },
-      },
-      `${title}\n${body}\n${normalizedRows.map((row, index) => `${index + 1}. ${row.title}`).join("\n")}\n${footer}`
-    );
+    const lines = normalizedRows.map((row, index) => {
+      const desc = row.description ? `\n   ${row.description}` : "";
+      return `◇ ${index + 1}. ${row.title}${desc}`;
+    });
+    const message = [
+      `✧ *${title.toUpperCase()}*`,
+      "",
+      body,
+      "",
+      ...lines,
+      "",
+      footer,
+      sw ? "Jibu kwa namba au jina la chaguo." : "Reply with the option number or name.",
+    ].join("\n");
+    await this.sender.sendText(remoteJid, message);
   }
 
   private async sendPage(
@@ -808,20 +815,10 @@ export class CustomerSupportBot {
     const sw = this.language(state) === "sw";
     state.menuOptions = [];
     await this.options.conversations?.save(remoteJid, state);
-    await this.sendInteractive(
-      remoteJid,
-      {
-        replyButtons: {
-          body,
-          footer: sw ? "Msaada: HELP" : "Help: HELP",
-          buttons: [
-            { id: "BACK", text: sw ? "Nyuma" : "Back" },
-            { id: "MAIN_MENU", text: sw ? "Menyu kuu" : "Main menu" },
-          ],
-        },
-      },
-      `${body}\n${sw ? "Tuma BACK kurudi au MENU kwa menyu kuu." : "Send BACK to return or MENU for the main menu."}`
-    );
+    const footer = sw
+      ? "↩ BACK = rudi | ⌂ MENU = menyu kuu"
+      : "↩ BACK = back | ⌂ MENU = main menu";
+    await this.sender.sendText(remoteJid, `${body}\n\n${footer}`);
   }
 
   private async sendSubmenu(
@@ -991,6 +988,7 @@ export class CustomerSupportBot {
 
   private guestAction(command: string): boolean {
     return [
+      "GUEST_LOGIN",
       "GUEST_ABOUT",
       "GUEST_SERVICES",
       "GUEST_HOW",
@@ -1006,6 +1004,10 @@ export class CustomerSupportBot {
     command: string,
     state: SupportConversationState
   ): Promise<void> {
+    if (command === "GUEST_LOGIN") {
+      await this.startLoginFlow(remoteJid, state);
+      return;
+    }
     if (command === "GUEST_CONTACT") {
       await this.sendSupportTopics(remoteJid, state);
       return;
@@ -1532,11 +1534,99 @@ export class CustomerSupportBot {
     );
   }
 
+  private normalizePhoneInput(input: string): string | null {
+    const trimmed = input.trim().replace(/[\s\-()]/g, "");
+    const digits = trimmed.startsWith("+") ? trimmed.slice(1) : trimmed;
+    if (!/^\d{9,15}$/.test(digits)) return null;
+    let normalized = digits;
+    if (/^0\d{9}$/.test(digits)) normalized = `255${digits.slice(1)}`;
+    if (/^[67]\d{8}$/.test(digits)) normalized = `255${digits}`;
+    if (!/^255[67]\d{8}$/.test(normalized) && !/^\d{10,15}$/.test(normalized)) {
+      return null;
+    }
+    return `+${normalized}`;
+  }
+
+  private async startLoginFlow(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    const sw = this.language(state) === "sw";
+    state.screen = "awaiting_login_phone";
+    state.loginPhone = null;
+    state.pendingAction = null;
+    state.returnScreen = "guest_menu";
+    state.menuOptions = [];
+    await this.options.conversations?.save(remoteJid, state);
+    await this.sender.sendText(
+      remoteJid,
+      sw
+        ? "✧ Ingia kwenye akaunti\n\nAndika namba yako ya simu iliyosajiliwa (mfano: 07XXXXXXXX au 2557XXXXXXXX).\n\nTuma BACK kurudi au MENU kwenda menyu kuu.\nUsitume PIN au nenosiri kwa hatua hii."
+        : "✧ Log in to account\n\nType your registered phone number (example: 07XXXXXXXX or 2557XXXXXXXX).\n\nSend BACK to return or MENU for main menu.\nDo not send your PIN or password in this step."
+    );
+  }
+
+  private async handleLoginPhone(
+    remoteJid: string,
+    text: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    const sw = this.language(state) === "sw";
+    if (/^(cancel|ghairi|back|nyuma|menu)$/i.test(text) || this.isMenuRequest(text)) {
+      state.loginPhone = null;
+      state.screen = "guest_menu";
+      await this.saveAndReply(remoteJid, state, () => this.sendGuestMenu(remoteJid, state));
+      return;
+    }
+    const phone = this.normalizePhoneInput(text);
+    if (!phone) {
+      await this.sender.sendText(
+        remoteJid,
+        sw
+          ? "Namba ya simu haijatambulika. Tuma namba sahihi kama 07XXXXXXXX au 2557XXXXXXXX. Tuma BACK kurudi."
+          : "That phone number is not valid. Send a valid number like 07XXXXXXXX or 2557XXXXXXXX. Send BACK to return."
+      );
+      return;
+    }
+    if (!this.options.selfService) {
+      await this.sendTemporaryError(remoteJid, state);
+      return;
+    }
+    try {
+      const identity = await this.options.selfService.identify(phone);
+      if (!identity.registered) {
+        state.loginPhone = null;
+        await this.options.conversations?.save(remoteJid, state);
+        await this.sender.sendText(
+          remoteJid,
+          sw
+            ? "Akaunti ya namba hii haijapatikana. Hakikisha umesajili kwenye programu rasmi, au tumia Jisajili kwenye app."
+            : "No account was found for this number. Make sure you registered in the official app, or use Register in app."
+        );
+        await this.sendGuestMenu(remoteJid, state);
+        return;
+      }
+      state.registered = true;
+      state.accountStatus = identity.accountStatus;
+      state.memberName = identity.fullName ?? null;
+      state.hasAccessPin = identity.hasAccessPin;
+      state.loginPhone = phone;
+      state.pendingAction = "profile";
+      state.returnScreen = "member_menu";
+      await this.options.conversations?.save(remoteJid, state);
+      await this.promptForPin(remoteJid, state);
+    } catch (error) {
+      if (!(error instanceof SelfServiceError)) throw error;
+      this.options.onServiceError?.(error.code, error.status);
+      await this.sendTemporaryError(remoteJid, state);
+    }
+  }
+
   private async promptForPin(
     remoteJid: string,
     state: SupportConversationState
   ): Promise<void> {
-    const phone = this.phoneFromJid(remoteJid);
+    const phone = state.loginPhone ?? this.phoneFromJid(remoteJid);
     if (phone && this.options.selfService) {
       try {
         const identity = await this.options.selfService.identify(phone);
@@ -1592,10 +1682,14 @@ export class CustomerSupportBot {
     state: SupportConversationState
   ): Promise<void> {
     if (/^(ghairi|cancel|menu|back|nyuma)$/i.test(text)) {
-      state.screen = "member_menu";
       state.pendingAction = null;
+      const wasLogin = Boolean(state.loginPhone);
+      state.loginPhone = null;
+      state.accessToken = null;
+      state.tokenExpiresAt = null;
+      state.screen = wasLogin ? "guest_menu" : "member_menu";
       await this.saveAndReply(remoteJid, state, () =>
-        this.sendMemberMenu(remoteJid, state)
+        wasLogin ? this.sendGuestMenu(remoteJid, state) : this.sendMemberMenu(remoteJid, state)
       );
       return;
     }
@@ -1608,7 +1702,7 @@ export class CustomerSupportBot {
       );
       return;
     }
-    const phone = this.phoneFromJid(remoteJid);
+    const phone = state.loginPhone ?? this.phoneFromJid(remoteJid);
     if (!phone || !this.options.selfService) {
       throw new SelfServiceError("BACKEND_UNAVAILABLE", 0);
     }
@@ -1818,7 +1912,7 @@ export class CustomerSupportBot {
     state: SupportConversationState
   ): Promise<void> {
     const sw = this.language(state) === "sw";
-    const title = sw ? "Chagua kikundi" : "Choose a group";
+    const title = sw ? "Chagua Kikundi" : "Choose Group";
     const page = Math.max(1, state.page ?? 1);
     const start = (page - 1) * GROUP_PAGE_SIZE;
     const visibleGroups = groups.slice(start, start + GROUP_PAGE_SIZE);
@@ -1830,46 +1924,27 @@ export class CustomerSupportBot {
     }));
     state.pageHasMore = hasNext;
     await this.options.conversations?.save(remoteJid, state);
-    const groupRows = visibleGroups.map((group) => ({
-      id: group.id,
-      title: group.name.slice(0, 24),
-    }));
-    await this.sendInteractive(
-      remoteJid,
-      {
-        replyButtons: {
-          body: `*${title}*\n${sw
-            ? `Taarifa zitaombwa kwa kikundi hiki pekee. Ukurasa ${page}. Tuma BACK kurudi.`
-            : `Data will be requested only for the selected group. Page ${page}. Send BACK to return.`}`,
-          footer: sw ? "Tuma BACK kurudi kwenye menyu." : "Send BACK to return to the menu.",
-          buttons: groupRows.map(({ id, title: buttonText }) => ({
-            id,
-            text: buttonText,
-          })),
-        },
-      },
-      `${title}:\n${visibleGroups.map((group, index) => `${index + 1}. ${group.name}`).join("\n")}`
+    const lines = visibleGroups.map((group, index) =>
+      `◇ ${index + 1}. ${group.name} (${this.roleLabel(group.role, sw)})`
     );
-    if (hasPrevious || hasNext) {
-      const buttons = [];
-      if (hasPrevious) {
-        buttons.push({ id: "GROUPS_PREVIOUS_PAGE", text: sw ? "Vilivyotangulia" : "Previous groups" });
-      }
-      if (hasNext) {
-        buttons.push({ id: "GROUPS_NEXT_PAGE", text: sw ? "Vingine" : "More groups" });
-      }
-      buttons.push({ id: "BACK", text: sw ? "Nyuma" : "Back" });
-      await this.sendInteractive(
-        remoteJid,
-        {
-          replyButtons: {
-            body: sw ? `Ukurasa ${page} wa vikundi.` : `Group page ${page}.`,
-            buttons,
-          },
-        },
-        `${sw ? "Vikundi" : "Groups"} · ${page}${hasNext ? ` · ${sw ? "Tuma GROUPS_NEXT_PAGE" : "Send GROUPS_NEXT_PAGE"}` : ""}`
-      );
-    }
+    const nav = [];
+    if (hasPrevious) nav.push(sw ? "◇ P. Vikundi vilivyotangulia" : "◇ P. Previous groups");
+    if (hasNext) nav.push(sw ? "◇ N. Vikundi vingine" : "◇ N. More groups");
+    nav.push(sw ? "◇ 0. Rudi" : "◇ 0. Back");
+    const message = [
+      `✧ *${title.toUpperCase()}*`,
+      "",
+      sw
+        ? `Ukurasa ${page}. Chagua kikundi kwa namba. Taarifa zitaombwa kwa kikundi hicho pekee.`
+        : `Page ${page}. Choose a group by number. Data will be requested for that group only.`,
+      "",
+      ...lines,
+      "",
+      ...nav,
+      "",
+      sw ? "Jibu kwa namba ya kikundi." : "Reply with the group number.",
+    ].join("\n");
+    await this.sender.sendText(remoteJid, message);
   }
 
   private async changeGroupPage(
@@ -1965,29 +2040,14 @@ export class CustomerSupportBot {
       const body = `${formatted}${pageLabel}${filterLabel}`.slice(0, 3500);
       if (page) {
         const sw = this.language(state) === "sw";
-        const buttons = [];
-        if ((state.page ?? 1) > 1) {
-          buttons.push({ id: "PREVIOUS_PAGE", text: sw ? "Iliyotangulia" : "Previous" });
-        }
-        if (state.pageHasMore) {
-          buttons.push({ id: "NEXT_PAGE", text: sw ? "Inayofuata" : "Next" });
-        }
-        buttons.push({ id: "BACK", text: sw ? "Nyuma" : "Back" });
-        await this.sendInteractive(
-          remoteJid,
-          {
-            replyButtons: {
-              body,
-              footer: sw ? "MENU: menyu kuu · HELP: msaada" : "MENU: main menu · HELP: help",
-              buttons,
-            },
-          },
-          `${body}\n${sw ? "Tuma BACK kurudi." : "Send BACK to return."}`
-        );
+        const nav = [];
+        if ((state.page ?? 1) > 1) nav.push(sw ? "◇ P = ukurasa uliotangulia" : "◇ P = previous page");
+        if (state.pageHasMore) nav.push(sw ? "◇ N = ukurasa unaofuata" : "◇ N = next page");
+        nav.push(sw ? "↩ BACK = rudi | ⌂ MENU = menyu kuu" : "↩ BACK = back | ⌂ MENU = main menu");
+        await this.sender.sendText(remoteJid, `${body}\n\n${nav.join("\n")}`);
       } else {
         await this.sendPage(remoteJid, state, body);
-      }
-    } catch (error) {
+      }    } catch (error) {
       if (!(error instanceof SelfServiceError)) throw error;
       this.options.onServiceError?.(error.code, error.status);
       if (error.code === "SESSION_EXPIRED") {

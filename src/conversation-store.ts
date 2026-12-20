@@ -11,6 +11,7 @@ export type SupportConversationState = {
     | "guest_menu"
     | "account_restricted"
     | "awaiting_pin"
+    | "awaiting_login_phone"
     | "member_menu"
     | "group_menu"
     | "selecting_group"
@@ -46,6 +47,7 @@ export type SupportConversationState = {
   notificationFilter?: "all" | "read" | "unread";
   supportCategory?: "Muonekano" | "Kufanya kazi" | "Taarifa" | "Nyingine" | null;
   supportDraft?: string | null;
+  loginPhone?: string | null;
   menuOptions?: Array<{ id: string; title: string }>;
 };
 
