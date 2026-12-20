@@ -533,6 +533,10 @@ export class CustomerSupportBot {
       return;
     }
 
+    if (text === "LOGOUT") {
+      await this.handleLogout(message.remoteJid, state);
+      return;
+    }
     if (this.guestAction(text)) {
       await this.handleGuestAction(message.remoteJid, text, state);
       return;
@@ -748,6 +752,7 @@ export class CustomerSupportBot {
       { id: "NOTIFICATIONS_MENU", title: sw ? "Taarifa na arifa" : "Notifications" },
       { id: "SETTINGS_MENU", title: sw ? "Mipangilio" : "Settings" },
       { id: "MEMBER_HELP", title: sw ? "Msaada" : "Help" },
+      { id: "LOGOUT", title: sw ? "Toka kwenye akaunti" : "Log out" },
     ];
     if (state.hasAccessPin === false) {
       rows.unshift({
@@ -923,12 +928,13 @@ export class CustomerSupportBot {
       },
       settings_menu: {
         title: sw ? "Mipangilio" : "Settings",
-        body: sw ? "Mipangilio ya arifa haijapatikana kupitia WhatsApp." : "Notification preferences are not available through WhatsApp.",
+        body: sw ? "Badilisha mipangilio ya huduma hii ya WhatsApp." : "Manage this WhatsApp service session.",
         rows: [
           { id: "LANGUAGE", title: sw ? "Badilisha lugha" : "Change language" },
           { id: "SWITCH_GROUP", title: sw ? "Badili kikundi" : "Switch group" },
           { id: "DATA_ACCOUNT", title: sw ? "Taarifa za akaunti" : "Account information" },
           { id: "HELP_ACCOUNT", title: sw ? "Msaada wa akaunti" : "Account help" },
+          { id: "LOGOUT", title: sw ? "Toka kwenye akaunti" : "Log out" },
         ],
       },
       member_help: {
@@ -1779,6 +1785,42 @@ export class CustomerSupportBot {
             : (sw ? "⚠️ Huduma ya uthibitishaji haipatikani kwa sasa. Jaribu tena baadaye." : "⚠️ PIN verification is temporarily unavailable. Please try again later.");
       await this.sender.sendText(remoteJid, message);
     }
+  }
+
+  private async handleLogout(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    const sw = this.language(state) === "sw";
+    state.registered = false;
+    state.accountStatus = null;
+    state.memberName = null;
+    state.hasAccessPin = null;
+    state.accessToken = null;
+    state.tokenExpiresAt = null;
+    state.selectedGroupId = null;
+    state.selectedGroupName = null;
+    state.pendingAction = null;
+    state.currentAction = null;
+    state.returnScreen = null;
+    state.page = 1;
+    state.pageHasMore = false;
+    state.dateFrom = null;
+    state.dateTo = null;
+    state.notificationFilter = "all";
+    state.supportCategory = null;
+    state.supportDraft = null;
+    state.loginPhone = null;
+    state.screen = "guest_menu";
+    state.menuOptions = [];
+    await this.options.conversations?.save(remoteJid, state);
+    await this.sender.sendText(
+      remoteJid,
+      sw
+        ? "✅ Umetoka kwenye akaunti yako ya WhatsApp. Taarifa zako binafsi hazitaonekana tena mpaka uingie tena."
+        : "✅ You have been logged out. Your private information will not be shown until you log in again."
+    );
+    await this.sendGuestMenu(remoteJid, state);
   }
 
   private async handleMemberAction(
