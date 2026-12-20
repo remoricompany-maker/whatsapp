@@ -979,8 +979,8 @@ export class CustomerSupportBot {
         ? "🤝 *Jinsi ya kujiunga*\nTengeneza akaunti kwenye programu rasmi, thibitisha namba yako, kisha tumia mwaliko wa kikundi kutoka kwa kiongozi wake. Uanachama lazima uwe hai ili kuona huduma za kikundi."
         : "🤝 *How to join*\nCreate an account in the official app, verify your phone, then use an invitation from a group leader. Active membership is required to view group services.",
       GUEST_HELP: sw
-        ? "🆘 *Msaada*\nChagua mada kwenye menyu ya mteja au tuma HELP ukiwa ndani ya menyu yoyote. Kwa ombi la msaada, usiweke PIN, OTP au nenosiri."
-        : "🆘 *Help*\nChoose a topic from the customer menu or send HELP from any menu. Do not include your PIN, OTP, or password in a support request.",
+        ? "🆘 *Msaada*\n\nKwa msaada wa haraka wasiliana nasi:\n📞 Simu/WhatsApp: 0740430220\n👤 Jina: Vikoba Manager\n\nUnaweza pia kuchagua \"Wasiliana nasi\" kwenye menyu kutuma ombi la msaada.\nUsitume PIN, OTP au nenosiri."
+        : "🆘 *Help*\n\nFor quick help contact us:\n📞 Phone/WhatsApp: 0740430220\n👤 Name: Vikoba Manager\n\nYou can also choose \"Contact us\" from the menu to submit a support request.\nDo not send your PIN, OTP, or password.",
     };
     await this.options.conversations?.save(remoteJid, state);
     await this.sendPage(remoteJid, state, pages[action] ?? pages.GUEST_HELP);
@@ -1369,6 +1369,37 @@ export class CustomerSupportBot {
     );
   }
 
+  private async sendContactPage(
+    remoteJid: string,
+    state: SupportConversationState
+  ): Promise<void> {
+    const sw = this.language(state) === "sw";
+    state.returnScreen = state.screen;
+    state.screen = "guest_page";
+    state.menuOptions = [
+      { id: "SUPPORT_START", title: sw ? "Tuma ombi la msaada" : "Submit support request" },
+      { id: "BACK", title: sw ? "Rudi nyuma" : "Back" },
+      { id: "MAIN_MENU", title: sw ? "Menyu kuu" : "Main menu" },
+    ];
+    await this.options.conversations?.save(remoteJid, state);
+    const body = [
+      sw ? "✧ *WASILIANA NASI*" : "✧ *CONTACT US*",
+      "",
+      sw ? "Kwa msaada wa haraka wasiliana na:" : "For quick help contact:",
+      "📞 WhatsApp/Simu: 0740430220",
+      "👤 Jina: Vikoba Manager",
+      "",
+      sw ? "Unaweza pia kutuma ombi la msaada kupitia mfumo huu." : "You can also submit a support request through this system.",
+      "",
+      "◇ 1. " + (sw ? "Tuma ombi la msaada" : "Submit support request"),
+      "◇ 2. " + (sw ? "Rudi nyuma" : "Back"),
+      "◇ 3. " + (sw ? "Menyu kuu" : "Main menu"),
+      "",
+      sw ? "Jibu kwa namba." : "Reply with a number.",
+    ].join("\n");
+    await this.sender.sendText(remoteJid, body);
+  }
+
   private async sendSupportTopics(
     remoteJid: string,
     state: SupportConversationState
@@ -1656,13 +1687,13 @@ export class CustomerSupportBot {
       return;
     }
     if (!state.hasAccessPin) {
+      // Don't block on a possibly stale identify flag; backend verifies the PIN.
       await this.sender.sendText(
         remoteJid,
         this.language(state) === "sw"
-          ? "🔐 Hujawahi kuweka PIN ya WhatsApp. Iweke kwanza kwenye programu: Mipangilio → Usalama → PIN ya huduma ya WhatsApp."
-          : "🔐 You have not set a WhatsApp PIN yet. Set it in the app: Settings → Security → WhatsApp service PIN."
+          ? "⚠ Mfumo haujaona PIN ya WhatsApp kwenye akaunti hii kwa sasa. Kama tayari umeiweka, tuma PIN yako ya tarakimu 4 sasa. Kama bado, weka PIN kwenye programu (Mipangilio → Usalama → PIN ya huduma ya WhatsApp) au wasiliana na msaada: 0740430220 (Vikoba Manager)."
+          : "⚠ A WhatsApp PIN was not detected for this account right now. If you already set it, send your 4-digit PIN now. If not, set it in the app (Settings → Security → WhatsApp service PIN) or contact support: 0740430220 (Vikoba Manager)."
       );
-      return;
     }
     state.screen = "awaiting_pin";
     state.accessToken = null;
