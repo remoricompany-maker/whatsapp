@@ -1,3 +1,120 @@
+﻿<div align="center">
+
+  <img src="https://raw.githubusercontent.com/Agreytemu/remori-technology/main/website/public/vikoba-mark.png" alt="Vikoba mark" width="120" />
+
+  <h1>Vikoba WhatsApp Service</h1>
+
+  <p><strong>Durable WhatsApp messaging, QR authentication, queueing, and member self-service callbacks.</strong></p>
+
+  <p>
+    <img src="https://img.shields.io/badge/Node.js-20%2B-339933?style=for-the-badge&logo=node.js&logoColor=white" alt="Node.js 20+" />
+    <img src="https://img.shields.io/badge/TypeScript-strict-3178C6?style=for-the-badge&logo=typescript&logoColor=white" alt="TypeScript" />
+    <img src="https://img.shields.io/badge/Baileys-WhatsApp-25D366?style=for-the-badge&logo=whatsapp&logoColor=white" alt="Baileys WhatsApp" />
+    <img src="https://img.shields.io/badge/Express-5-000000?style=for-the-badge&logo=express&logoColor=white" alt="Express 5" />
+    <img src="https://img.shields.io/badge/PostgreSQL-16%2B-4169E1?style=for-the-badge&logo=postgresql&logoColor=white" alt="PostgreSQL" />
+  </p>
+
+  <p>
+    <a href="#overview">Overview</a> Â·
+    <a href="#quick-start">Quick start</a> Â·
+    <a href="#environment">Environment</a> Â·
+    <a href="#security">Security</a> Â·
+    <a href="#quality-gates">Quality gates</a>
+  </p>
+
+</div>
+
+---
+
+## Overview
+
+This service owns the live WhatsApp connection for Vikoba. It receives and sends messages, stores durable queues and sessions, and calls the Vikoba API for authenticated member self-service.
+
+```mermaid
+flowchart LR
+    USER["WhatsApp User"] <-->|messages| WA["WhatsApp Service\nthis service"]
+    WA -->|SQL/queue| DB[("PostgreSQL")]
+    WA -->|Internal HTTPS + shared token| API["Vikoba API\nbackend-services/vikoba-api"]
+    API -->|notifications| WA
+```
+
+Run exactly **one replica**. The WhatsApp Web session is stateful and must not be load-balanced across multiple instances.
+
+---
+
+## Quick start
+
+From this directory:
+
+```powershell
+Copy-Item .env.example .env
+npm install
+npm run migrate
+npm run dev
+```
+
+Default port: `4001`.
+
+Health check:
+
+```powershell
+curl http://localhost:4001/health
+```
+
+---
+
+## Environment
+
+| Variable | Purpose |
+| --- | --- |
+| `PORT` | HTTP port, usually `4001` |
+| `DATABASE_URL` | PostgreSQL connection string |
+| `DATABASE_SSL` | Enable TLS for PostgreSQL |
+| `WHATSAPP_ENCRYPTION_KEY` | 32-byte base64 key for credentials/queue payloads |
+| `WHATSAPP_SERVICE_TOKEN` | Shared secret with Vikoba API |
+| `VICOBA_BACKEND_URL` | Vikoba API origin for self-service callbacks |
+| `WA_ACCOUNT_ID` | Stable WhatsApp account id |
+| `WA_INSTANCE_ID` | Unique id for the running instance |
+| `WA_QR_TTL_MS`, `WA_LOCK_TTL_MS`, `WA_QUEUE_*`, `WA_RECONNECT_*` | Runtime tuning; see `.env.example` |
+
+Generate secrets:
+
+```powershell
+node -e "console.log(require('node:crypto').randomBytes(32).toString('base64'))"
+node -e "console.log(require('node:crypto').randomBytes(48).toString('base64url'))"
+```
+
+---
+
+## Security
+
+- `WHATSAPP_SERVICE_TOKEN` must match the Vikoba API exactly.
+- Never expose the token in the mobile app or any `EXPO_PUBLIC_*` variable.
+- Keep the service behind a trusted proxy when rate limiting by forwarded IP.
+- Use private networking when both services are in the same platform.
+- Never commit `.env`, session files, or credentials.
+
+---
+
+## Quality gates
+
+```powershell
+npm run typecheck
+npm test
+```
+
+---
+
+## Documentation links
+
+- Platform backend repo: [`remoricompany-maker/vikoba-kidigitali-`](https://github.com/remoricompany-maker/vikoba-kidigitali-)
+- System connections: [`SYSTEM_CONNECTIONS.md`](https://github.com/remoricompany-maker/vikoba-kidigitali-/blob/main/docs/architecture/SYSTEM_CONNECTIONS.md)
+- Backend PRD: [`BACKEND_PRD.md`](https://github.com/remoricompany-maker/vikoba-kidigitali-/blob/main/docs/product/BACKEND_PRD.md)
+
+---
+
+## Original deployment notes
+
 # VICOBA WhatsApp Service
 
 Independent TypeScript service for WhatsApp Web QR authentication and durable notifications.
@@ -89,3 +206,4 @@ npm test
 npm run build
 npm start
 ```
+
